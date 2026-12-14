@@ -15,6 +15,7 @@ const Sim := preload("res://scripts/sim.gd")
 const Net := preload("res://scripts/net.gd")
 const ArenaView := preload("res://scripts/arena_view.gd")
 const PhoneHub := preload("res://scripts/phone/phone_hub.gd")
+const QrView := preload("res://scripts/qr_view.gd")
 
 const TICK_DT := 1.0 / Sim.TICK_RATE
 
@@ -34,6 +35,8 @@ var start_btn: Button
 var ip_hint: Label
 var result_panel: Control
 var result_label: Label
+var qr_box: HBoxContainer
+var qr_view: QrView
 
 var _accum: float = 0.0
 var _last_lead_tick: int = -1000
@@ -182,6 +185,24 @@ func _build_lobby() -> Control:
 	ip_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	ip_hint.custom_minimum_size = Vector2(520, 0)
 	vb.add_child(ip_hint)
+
+	# 手机手柄二维码：四个手机轮流手输 IP 会毁掉体验，扫一下就进场
+	qr_box = HBoxContainer.new()
+	qr_box.add_theme_constant_override("separation", 14)
+	qr_box.visible = false
+	vb.add_child(qr_box)
+
+	qr_view = QrView.new()
+	qr_view.custom_minimum_size = Vector2(168, 168)
+	qr_view.size_flags_vertical = Control.SIZE_SHRINK_BEGIN
+	qr_box.add_child(qr_view)
+
+	var qr_hint := Label.new()
+	qr_hint.text = "手机扫这个码\n直接打开手柄页面"
+	qr_hint.add_theme_color_override("font_color", Color(1, 1, 1, 0.55))
+	qr_hint.add_theme_font_size_override("font_size", 13)
+	qr_hint.size_flags_vertical = Control.SIZE_SHRINK_BEGIN
+	qr_box.add_child(qr_hint)
 
 	players_box = VBoxContainer.new()
 	players_box.add_theme_constant_override("separation", 3)
@@ -338,13 +359,24 @@ func _on_net_request_lobby() -> void:
 		net.host_begin_lobby()
 
 
+## 开服后显示手机手柄二维码。编码失败就静默隐藏，不让它挡住流程。
+func _show_qr(url: String) -> void:
+	if qr_box == null or qr_view == null:
+		return
+	var ok := qr_view.set_text(url)
+	qr_box.visible = ok
+	if not ok:
+		push_warning("二维码生成失败：%s" % url)
+
+
 func _on_lobby_changed(_players: Dictionary) -> void:
 	_refresh_players()
 	if net.mode == Net.Mode.HOST:
 		var ip := net.my_ip_hint()
-		ip_hint.text = "电脑联机：%s:%d　　手机手柄：http://%s:8080" % [
+		ip_hint.text = "电脑联机：%s:%d\n手机手柄：http://%s:8080" % [
 			ip, int(port_edit.value), ip]
 		start_btn.disabled = net.players.is_empty() and phone_hub.pad_count() == 0
+		_show_qr("http://%s:8080" % ip)
 	elif net.mode == Net.Mode.CLIENT:
 		ip_hint.text = "已连接主机，等待房主开始"
 

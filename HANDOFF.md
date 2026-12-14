@@ -2,7 +2,7 @@
 
 > **给接手这个项目的模型/开发者看的。**
 > 本文档描述的是**经实测验证的当前状态**，不是计划。
-> 最后验证时间：2026-12-14，全量测试 **9/9 通过**。
+> 最后验证时间：2026-12-14，全量测试 **13/13 通过**。
 >
 > 先读本文档，再读 `README.md`（README 面向玩家和设计说明，本文档面向实现者）。
 
@@ -11,9 +11,10 @@
 ## 0. 一句话现状
 
 **已有一个可玩的局域网 4 人坦克对战原型，联机同步正确性经过多进程实测验证。**
-**手机当手柄（HTTP + WebSocket 虚拟摇杆）已实现并通过端到端验证**，但**还没有在真实手机上测过**。
+**手机当手柄（HTTP + WebSocket 虚拟摇杆）+ 扫码进场（自研 QR 生成器）已实现并通过自动化验证**，
+但**还没有在真实手机上测过**。
 
-下一步：真机验证 + 接入 QR 码 + 音效。
+下一步：真机验证 + 音效。
 
 ---
 
@@ -93,7 +94,28 @@
 - 主机开服时自动启动手机服务；`main.gd` 的 `_process` **每帧都泵 phone_hub**（不在对局也要泵）
 - 主机主循环里，手机输入与本机输入一样提前 `INPUT_DELAY` 生效
 
-### 2.6 测试（`tests/`，**9 个场景全部通过**）
+### 2.6 扫码进场 `scripts/qr.gd` + `scripts/qr_view.gd`（已实现，未真机扫过）
+
+自研 QR 生成器，**无第三方依赖**。用途单一：把 `http://192.168.x.x:8080` 编成二维码，
+开服时直接画在大厅里，手机扫一下进场（省掉四个人轮流手输 IP）。
+
+- `scripts/qr.gd`（583 行）：字节模式、纠错 M/L、版本 1-10、8 种掩码择优
+- `scripts/qr_view.gd`（69 行）：Control 渲染，含 4 模块静区、整数倍模块缩放
+- `main.gd` 开服时调用 `_show_qr(url)`；编码失败静默隐藏，不阻断流程
+
+**为什么值得信任**（不是"我自己编码自己解码"）：
+1. 结构校验：定位/定时/校正图形、暗模块位置
+2. 格式信息用 BCH 独立重算比对（`format(M,mask0) == 0x5412`）
+3. **Reed-Solomon 用 Python 独立实现验证** —— 判据是"码字多项式在生成元的所有根处求值为 0"，
+   这个判据与算法实现无关（`tests/rs_reference.py`，且先自检了判据本身）
+4. **完整解码往返**：Python 独立解码器把每个矩阵还原成原文（`tests/qr_decode_reference.py`）
+5. **从真实渲染像素解码**：Godot 截屏裁出二维码 → 导出 0/1 网格 → Python 解码，
+   得到 `http://169.254.146.89:8080`（`tests/qr_screenshot_decode.py`）
+
+> 第 5 条是最强的那个：它证明 qr_view.gd **实际画出的像素**（静区、整数对齐、颜色对比）
+> 是可扫描的，而不只是内存里的矩阵正确。
+
+### 2.7 测试（`tests/`，**13 个场景全部通过**）
 
 ```powershell
 cd D:\GameDev2
@@ -110,26 +132,30 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_all_tests.ps1
 | `live-2p` | `live_main.gd` | 跑真实 `Main.tscn`（含大厅 UI + Input 模拟按键）1500 tick |
 | `live-3p` | 同上 | 同上，3 人 |
 | `phone-link` | `phone_test_main.gd` | HTTP 页面下发、路径穿越 404、pid 分配、输入解码、满房拒绝、静默归零 |
-| `phone-e2e` | `phone_e2e_main.gd` | **真实 `Main.tscn` + 模拟手机**，验证手机输入真的驱动了坦克（实测移动 51.4px） |
+| `phone-e2e` | `phone_e2e_main.gd` | **真实 `Main.tscn` + 模拟手机**，验证手机输入真的驱动了坦克（实测 51.4px） |
+| `qr-generator` | `test_qr.gd` | 结构、格式信息 BCH、版本选择、8 掩码、导出 ECC 块 |
+| `qr-reed-solomon` | `rs_reference.py` | Python 独立 GF(256) 实现，根求值判据 |
+| `qr-decode-roundtrip` | `qr_decode_reference.py` | Python 独立解码器还原每个矩阵的原文 |
+| `qr-rendered-pixels` | `qr_screenshot_decode.py` | **从真实截图像素解码** |
 
-**最近一次实测结果**：`ALL SCENARIOS PASSED`（9/9）。
+**最近一次实测结果**：`ALL SCENARIOS PASSED`（13/13）。
 
 **关于偶发失败**：多进程场景偶尔因上一场景进程未完全释放端口而失败。
 `run_all_tests.ps1` 里对这类场景做了**一次重试**（`Run-ScenarioRetry`）——
 真分叉重试也必然失败，所以这不会掩盖真问题。
 
 **单独跑的入口约定**（这个很容易踩）：
-- `extends SceneTree` 的入口脚本：`test_sim.gd` / `test_maps.gd` / `net_test_main.gd` / `live_main.gd` / `phone_test_main.gd` / `phone_e2e_main.gd` / `shot_main.gd`
-- `extends Node` 的实现：`net_runner_node.gd` / `live_runner_node.gd` / `phone_test.gd` / `phone_e2e.gd` / `shot_node.gd`
+- `extends SceneTree` 的入口脚本：`test_sim.gd` / `test_maps.gd` / `test_qr.gd` / `net_test_main.gd` / `live_main.gd` / `phone_test_main.gd` / `phone_e2e_main.gd` / `qr_screenshot_main.gd` / `shot_main.gd`
+- `extends Node` 的实现：`net_runner_node.gd` / `live_runner_node.gd` / `phone_test.gd` / `phone_e2e.gd` / `qr_screenshot_export.gd` / `shot_node.gd`
 - **不要混用**——`--script` 只接受 `SceneTree`/`MainLoop` 子类
 
 ---
 
 ## 3. 未完成 / 待办
 
-### 3.1 手机手柄：已实现，待真机验证
+### 3.1 手机手柄 / 扫码：已实现，待真机验证
 
-**代码已完成并通过自动化测试**（`phone-link` + `phone-e2e`）。
+**代码已完成并通过自动化测试**（`phone-link` + `phone-e2e` + 4 项 QR 测试）。
 剩下的是**只有真机才能验证的事**，按优先级：
 
 1. **真机连通性**（最高优先级，也最可能出问题）
@@ -137,20 +163,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_all_tests.ps1
    - Windows 首次监听会弹防火墙，选"允许专用网络"；没弹就手动放行 8080/8081
    - 排查顺序：先在 PC 上开 `http://127.0.0.1:8080`，PC 能开而手机不能 ⇒ 纯网络问题
 
-2. **手感调参**（自动化测不了）
+2. **二维码真机扫描**
+   - 自动化只能证明"像素级正确"，不能证明"某台手机相机在某个距离下能扫出来"
+   - 若扫不出：先调大 `qr_view.custom_minimum_size`（现在 168×168，v2 码模块 5px）
+   - 屏幕太小/距离太远时，纯 URL 长度决定了版本；可用更短的局域网 URL 或直接显示 IP 让手输兜底
+
+3. **手感调参**（自动化测不了）
    - 摇杆：`DEADZONE_ENTER 0.15` / `DEADZONE_EXIT 0.10`（迟滞）、`STICK_R_RATIO 0.28`
    - 若"转向太飘"，先调 `DEADZONE_ENTER`，再考虑给摇杆加平方曲线
    - `INPUT_DELAY` 现在是 `4` tick（≈67ms），**手机场景建议提到 6–8**（100–133ms）
 
-3. **防息屏（已知短板）**
+4. **防息屏（已知短板）**
    - `navigator.wakeLock` 在 `http://` 下不可用（需要安全上下文）
    - 当前只做了轻量降级（呼吸动画），**没有真正的防息屏**
    - 若真机测试确认会黑屏：引入 NoSleep 方案（循环播放极小静音 webm，base64 内联或静态文件）
    - 这是目前手机方案**最可能影响体验的缺口**
-
-4. **QR 码**（体验杀手级）
-   四个手机轮流输 `192.168.x.x:8080` 会毁掉体验。把它画在大屏上，手机扫一下进场。
-   GDScript 无内置 QR，需自带实现（version 2–3 约三五百行）。
 
 5. **多机压力**：4 台手机同 AP 时，2.4GHz 会明显拥塞；能上 5GHz 就上。
 
@@ -164,7 +191,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_all_tests.ps1
 
 **目标**：手机浏览器打开 `http://<PC-IP>:8080`，用虚拟摇杆控制坦克，走 WiFi 回传输入。
 
-**当前状态：已实现并通过自动化测试**（见 §2.5 / §2.6）。以下设计说明保留，用于解释实现决策。
+**当前状态：已实现并通过自动化测试**（见 §2.5 / §2.6 / §2.7）。以下设计说明保留，用于解释实现决策。
 **尚未在真实手机上验证过**，见 §3.1 的真机清单。
 
 设计已经讨论定稿，要点如下（详见对话记录，关键决策已固化在此）：
@@ -409,6 +436,25 @@ PowerShell 5.1 用系统 ANSI 代码页读 `.ps1`。实测：脚本里的中文�
 `run_all_tests.ps1` 的 `Run-ScenarioRetry` 会重试一次（换端口）——
 真分叉重试必然还失败，所以不会掩盖真问题。
 
+### 坑 15：GDScript 没有 `//` 整除运算符
+
+写 `int(x) // 8` 会报 `Expected expression after "/" operator`。
+必须用 `int(x / 8)`。
+
+### 坑 16：中文注释被压成乱码后会**吞掉下一行代码**，且报错行号是假的
+
+`qr.gd` 里我写了两行 `## 测试用：...` 中文注释，文件经 PowerShell 处理后被写成
+单行乱码，结果注释行把紧跟其后的 `func toMatrix()` 吃进了注释里，
+Godot 报的却是 300 行开外的 `//` 运算符错误 —— **完全误导**。
+
+排查手段（有效）：
+```powershell
+$lines = (Get-Content file.gd) ; for(...) { if ($lines[$i] -match '[^\x00-\x7F]') { ... } }
+```
+一旦确认文件是纯 ASCII，GitHub 报的行号才有意义。
+
+**结论：核心算法文件（`qr.gd`）的注释一律用英文**，避免 PowerShell 往返时被破坏。
+
 ---
 
 ## 6. 快速恢复上下文（冷启动清单）
@@ -440,14 +486,22 @@ PowerShell 5.1 用系统 ANSI 代码页读 `.ps1`。实测：脚本里的中文�
 | `scenes/Main.tscn` | - | 唯一场景（Control 根） | 稳定 |
 | `scripts/sim.gd` | 511 | **确定性模拟（核心）** | 稳定，勿轻改 |
 | `scripts/net.gd` | 286 | ENet 联机层 | 稳定 |
-| `scripts/main.gd` | 588 | 大厅 UI + 主循环 + 手机接入 | 稳定（含测试钩子） |
+| `scripts/main.gd` | 619 | 大厅 UI + 主循环 + 手机/二维码接入 | 稳定（含测试钩子） |
 | `scripts/arena_view.gd` | 211 | 渲染层 | 可自由改 |
+| `scripts/qr.gd` | 583 | **自研 QR 编码器**（字节模式，M/L，v1-10） | 已完成，待真机扫 |
+| `scripts/qr_view.gd` | 69 | 二维码渲染控件（静区+整数缩放） | 已完成，待真机扫 |
 | `scripts/phone/phone_hub.gd` | 119 | 手机手柄总入口 | 已完成，待真机 |
 | `scripts/phone/http_server.gd` | 183 | 8080 静态页面服务 | 已完成，待真机 |
 | `scripts/phone/ws_server.gd` | 353 | 8081 WebSocket + 槽位管理 | 已完成，待真机 |
 | `phone/index.html` | 484 | 手机页面（摇杆/开火/信号条） | 已完成，待真机 |
 | `tests/test_sim.gd` | 136 | 逻辑确定性测试 | 稳定 |
 | `tests/test_maps.gd` | 73 | 200 种子地图检查 | 稳定 |
+| `tests/test_qr.gd` | 228 | QR 结构/格式/版本/掩码 + 导出 ECC 块 | 稳定 |
+| `tests/rs_reference.py` | 114 | 独立 GF(256) RS 验证（根求值判据） | 稳定 |
+| `tests/qr_decode_reference.py` | 307 | 独立 QR 解码器（矩阵往返） | 稳定 |
+| `tests/qr_screenshot_decode.py` | 104 | 从真实渲染像素解码 | 稳定 |
+| `tests/qr_screenshot_export.gd` | 69 | 截屏导出 0/1 网格（Node） | 稳定 |
+| `tests/qr_screenshot_main.gd` | 10 | 上述入口（SceneTree） | 稳定 |
 | `tests/net_test_main.gd` | 15 | headless 联机入口（SceneTree） | 稳定 |
 | `tests/net_runner_node.gd` | 145 | headless 联机 Bot（Node） | 稳定 |
 | `tests/live_main.gd` | 13 | 真实场景入口（SceneTree） | 稳定 |
@@ -458,5 +512,5 @@ PowerShell 5.1 用系统 ANSI 代码页读 `.ps1`。实测：脚本里的中文�
 | `tests/phone_e2e.gd` | 133 | 手机端到端（Node） | 稳定 |
 | `tests/shot_main.gd` | 10 | 截图入口（SceneTree） | 稳定 |
 | `tests/shot_node.gd` | 36 | 截图实现（Node） | 稳定 |
-| `tests/run_all_tests.ps1` | 138 | 测试总入口（ASCII-only） | 稳定 |
+| `tests/run_all_tests.ps1` | 171 | 测试总入口（ASCII-only） | 稳定 |
 | `README.md` | - | 玩家向说明 + 设计思路 | 稳定 |

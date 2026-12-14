@@ -126,6 +126,42 @@ $e2eOut | Select-String 'PHONE E2E PASSED|FAIL|moved'
 $e2eOk = [bool]($e2eOut | Select-String 'PHONE E2E PASSED')
 $results += [pscustomobject]@{ Name = 'phone-e2e'; Pass = $e2eOk; Detail = '' }
 
+Write-Host ''
+Write-Host '=== 10/11 QR generator + independent decoders ===' -ForegroundColor Yellow
+$qrOut = & $godot --headless --path $root --script res://tests/test_qr.gd 2>&1
+$qrOut | Select-String 'QR_TESTS_OK|FAIL'
+$qrOk = [bool]($qrOut | Select-String 'QR_TESTS_OK')
+
+# Reed-Solomon cross-check (independent GF(256) implementation in Python)
+$rsOk = $false
+$rsOut = & python "$root\tests\rs_reference.py" 2>&1
+$rsOut | Select-String 'RS_ALL_OK|FAIL'
+$rsOk = [bool]($rsOut | Select-String 'RS_ALL_OK')
+
+# Full decode round-trip of every generated matrix (independent decoder)
+$decOk = $false
+$decOut = & python "$root\tests\qr_decode_reference.py" 2>&1
+$decOut | Select-String 'QR_DECODE_OK|FAIL'
+$decOk = [bool]($decOut | Select-String 'QR_DECODE_OK')
+
+$results += [pscustomobject]@{ Name = 'qr-generator'; Pass = $qrOk; Detail = '' }
+$results += [pscustomobject]@{ Name = 'qr-reed-solomon'; Pass = $rsOk; Detail = 'independent GF(256)' }
+$results += [pscustomobject]@{ Name = 'qr-decode-roundtrip'; Pass = $decOk; Detail = 'independent decoder' }
+
+Write-Host ''
+Write-Host '=== 11/11 QR rendered pixels (decode from a real screenshot) ===' -ForegroundColor Yellow
+$shotOut = & $godot --path $root --script res://tests/qr_screenshot_main.gd -- "$root/shots" 2>&1
+$shotOut | Select-String 'exported|url =|FAIL'
+$shotOk = $false
+if (Test-Path "$root\shots\05_qr_crop.pgm") {
+    $scrOut = & python "$root\tests\qr_screenshot_decode.py" 2>&1
+    $scrOut | Select-String 'DECODED from rendered|QR_SCREENSHOT_OK|FAIL'
+    $shotOk = [bool]($scrOut | Select-String 'QR_SCREENSHOT_OK')
+} else {
+    Write-Host '  (skipped: no rendered crop produced)' -ForegroundColor Yellow
+}
+$results += [pscustomobject]@{ Name = 'qr-rendered-pixels'; Pass = $shotOk; Detail = '' }
+
 Write-Host ""
 Write-Host "================ SUMMARY ================" -ForegroundColor Yellow
 $results | Format-Table Name, Pass -AutoSize
