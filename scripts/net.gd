@@ -309,8 +309,57 @@ func pending_count() -> int:
 	return _pending_ticks.size()
 
 
+## 猜一个手机能连上的局域网地址。
+##
+## 为什么不能"取第一个非回环 IPv4"：实测在 Windows 上，IP.get_local_addresses()
+## 会把蓝牙适配器的链路本地地址（169.254.x.x）排在最前面，而那是手机根本
+## 连不上的。二维码一旦印上它，扫了必然失败。
+##
+## 排序策略：
+##   1. 排除 169.254.x.x（APIPA 链路本地，无路由）
+##   2. 排除 127.x.x.x（回环）
+##   3. 优先 RFC1918 私网段：192.168 > 10. > 172.16-31（家用路由器最常见排前面）
+##   4. 其余（公网地址）放最后
 func my_ip_hint() -> String:
+	var private_192: Array = []
+	var private_10: Array = []
+	var private_172: Array = []
+	var others: Array = []
+
 	for ip in IP.get_local_addresses():
-		if ip.count(".") == 3 and not ip.begins_with("127."):
-			return ip
+		if ip.count(".") != 3:
+			continue                      # 跳过 IPv6
+		if ip.begins_with("127."):
+			continue                      # 回环
+		if ip.begins_with("169.254."):
+			continue                      # APIPA，无路由，手机连不上
+
+		if ip.begins_with("192.168."):
+			private_192.append(ip)
+		elif ip.begins_with("10."):
+			private_10.append(ip)
+		elif ip.begins_with("172."):
+			var second := int(ip.split(".")[1])
+			if second >= 16 and second <= 31:
+				private_172.append(ip)
+			else:
+				others.append(ip)
+		else:
+			others.append(ip)
+
+	for bucket in [private_192, private_10, private_172, others]:
+		if not bucket.is_empty():
+			return bucket[0]
 	return "127.0.0.1"
+
+
+## 所有可能被手机访问到的地址（供 UI 全列出来，避免用户连错）。
+func all_ip_hints() -> Array:
+	var out := []
+	for ip in IP.get_local_addresses():
+		if ip.count(".") != 3:
+			continue
+		if ip.begins_with("127.") or ip.begins_with("169.254."):
+			continue
+		out.append(ip)
+	return out

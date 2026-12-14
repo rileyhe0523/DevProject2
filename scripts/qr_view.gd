@@ -13,6 +13,9 @@ var _module_px: float = 4.0
 @export var quiet_zone: int = 4          ## 静区，标准要求 4 个模块
 @export var fg: Color = Color.BLACK
 @export var bg: Color = Color.WHITE
+## 每个模块的目标像素数。屏幕对屏幕拍摄（手机拍电脑）时，
+## 实测低于 8px 就很难识别 —— 5px 基本扫不出来。
+@export var min_module_px: float = 8.0
 
 
 ## 设置要编码的内容。返回是否成功。
@@ -36,11 +39,12 @@ func is_valid() -> bool:
 	return _size > 0
 
 
-## 最少可能需要多大（包含静区）
+## 最少可能需要多大（包含静区）。
+## 用 min_module_px 反推，保证无论如何缩放，模块都不低于可识别阈值。
 func _natural_px() -> float:
 	if _size == 0:
-		return 64.0
-	return (_size + quiet_zone * 2) * _module_px
+		return 320.0
+	return (_size + quiet_zone * 2) * min_module_px
 
 
 func _get_minimum_size() -> Vector2:

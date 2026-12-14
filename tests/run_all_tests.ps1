@@ -144,9 +144,18 @@ $decOut = & python "$root\tests\qr_decode_reference.py" 2>&1
 $decOut | Select-String 'QR_DECODE_OK|FAIL'
 $decOk = [bool]($decOut | Select-String 'QR_DECODE_OK')
 
+# STRICT decode: mirrors a real scanner (format word -> mask, no brute force).
+# This is the check that catches a wrong format word, which phones cannot read
+# but a brute-force decoder silently tolerates.
+$strictOk = $false
+$strictOut = & python "$root\tests\qr_strict_decode.py" 2>&1
+$strictOut | Select-String 'STRICT_DECODE_OK|FAIL'
+$strictOk = [bool]($strictOut | Select-String 'STRICT_DECODE_OK')
+
 $results += [pscustomobject]@{ Name = 'qr-generator'; Pass = $qrOk; Detail = '' }
 $results += [pscustomobject]@{ Name = 'qr-reed-solomon'; Pass = $rsOk; Detail = 'independent GF(256)' }
 $results += [pscustomobject]@{ Name = 'qr-decode-roundtrip'; Pass = $decOk; Detail = 'independent decoder' }
+$results += [pscustomobject]@{ Name = 'qr-strict-decode'; Pass = $strictOk; Detail = 'scanner-faithful' }
 
 Write-Host ''
 Write-Host '=== 11/11 QR rendered pixels (decode from a real screenshot) ===' -ForegroundColor Yellow

@@ -174,11 +174,17 @@ func _build(data: PackedByteArray) -> void:
 	# 4) codeword placement
 	_draw_codewords(codewords)
 
-	# 5) masks: try all 8, keep the lowest penalty
+	# 5) masks: try all 8, keep the lowest penalty.
+	#    _apply_best_mask() writes the WINNING mask's format bits itself.
 	_apply_best_mask()
 
-	# 6) format info
-	_draw_format_bits()
+	# 6) version info (version >= 7 only).
+	#
+	# DO NOT call _draw_format_bits() here. It force-writes mask 0, which
+	# silently overwrote the winning mask's format word. The matrix then said
+	# "mask 0" while the data was masked with something else -- our own
+	# brute-force decoders tolerated it, a real phone scanner cannot, because
+	# it reads the format word to learn which mask to undo.
 	if version >= 7:
 		_draw_version()
 
@@ -412,9 +418,21 @@ func _mask_bit(mask: int, x: int, y: int) -> bool:
 
 
 func _apply_best_mask() -> void:
+	# NOTE: this used to be subtly wrong. Each candidate iteration applied a mask
+	# AND wrote that candidate's format bits before cloning. The stored snapshot
+	# therefore carried the wrong format word, and writing the winner's format
+	# bits afterwards left a mix of two generations in those 15 positions.
+	# Real scanners read the format word to learn the mask, so the code decoded
+	# fine in our own brute-force tests but was unscannable by a phone.
+	#
+	# Fix: score with format bits written (the penalty rule needs them), but
+	# snapshot with the format area blanked; write the winner's format bits once.
 	var best_mask := 0
 	var best_penalty := -1
 	var best_modules: Array = []
+
+	# Remember the format-area coordinates so we can blank them uniformly.
+	var fmt_coords := _format_coords()
 
 	for mask in 8:
 		_apply_mask(mask)
@@ -423,11 +441,32 @@ func _apply_best_mask() -> void:
 		if best_penalty < 0 or p < best_penalty:
 			best_penalty = p
 			best_mask = mask
+			# Store the masked data with the timing/function pixels intact but
+			# with all format positions cleared, so they can be rewritten cleanly.
 			best_modules = _clone_modules()
+			for xy in fmt_coords:
+				best_modules[xy.y][xy.x] = false
 		_apply_mask(mask)       # XOR back to undo
 
 	modules = best_modules
 	_draw_format_bits_for_mask(best_mask)
+
+
+## All module coordinates occupied by the two format-information copies.
+func _format_coords() -> Array:
+	var coords: Array = []
+	for i in range(0, 6):
+		coords.append(Vector2i(8, i))
+	coords.append(Vector2i(8, 7))
+	coords.append(Vector2i(8, 8))
+	coords.append(Vector2i(7, 8))
+	for i in range(9, 15):
+		coords.append(Vector2i(14 - i, 8))
+	for i in range(0, 8):
+		coords.append(Vector2i(size - 1 - i, 8))
+	for i in range(8, 15):
+		coords.append(Vector2i(8, size - 15 + i))
+	return coords
 
 
 func _apply_mask(mask: int) -> void:

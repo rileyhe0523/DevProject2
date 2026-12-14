@@ -16,6 +16,7 @@ const Net := preload("res://scripts/net.gd")
 const ArenaView := preload("res://scripts/arena_view.gd")
 const PhoneHub := preload("res://scripts/phone/phone_hub.gd")
 const QrView := preload("res://scripts/qr_view.gd")
+const NetDiag := preload("res://scripts/net_diag.gd")
 
 const TICK_DT := 1.0 / Sim.TICK_RATE
 
@@ -35,8 +36,11 @@ var start_btn: Button
 var ip_hint: Label
 var result_panel: Control
 var result_label: Label
-var qr_box: HBoxContainer
+var qr_box: VBoxContainer
 var qr_view: QrView
+var net_diag_level: int = 0
+var net_diag_text: String = ""
+var diag_label: Label
 
 var _accum: float = 0.0
 var _last_lead_tick: int = -1000
@@ -101,9 +105,17 @@ func _build_lobby() -> Control:
 	bg.set_anchors_preset(Control.PRESET_FULL_RECT)
 	bg.mouse_filter = Control.MOUSE_FILTER_STOP
 
+	# 面板内容会随二维码/玩家列表变高。用 ScrollContainer 兜底，
+	# 保证小窗口或 720p 下也永远能看到底部按钮，而不是被裁掉。
+	var scroll := ScrollContainer.new()
+	scroll.set_anchors_preset(Control.PRESET_FULL_RECT)
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	bg.add_child(scroll)
+
 	var center := CenterContainer.new()
-	center.set_anchors_preset(Control.PRESET_FULL_RECT)
-	bg.add_child(center)
+	center.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	center.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	scroll.add_child(center)
 
 	var panel := PanelContainer.new()
 	var style := StyleBoxFlat.new()
@@ -111,12 +123,12 @@ func _build_lobby() -> Control:
 	style.border_color = Color("2c3546")
 	style.set_border_width_all(1)
 	style.set_corner_radius_all(12)
-	style.set_content_margin_all(28)
+	style.set_content_margin_all(24)
 	panel.add_theme_stylebox_override("panel", style)
 	center.add_child(panel)
 
 	var vb := VBoxContainer.new()
-	vb.add_theme_constant_override("separation", 10)
+	vb.add_theme_constant_override("separation", 8)
 	panel.add_child(vb)
 
 	var title := Label.new()
@@ -186,23 +198,37 @@ func _build_lobby() -> Control:
 	ip_hint.custom_minimum_size = Vector2(520, 0)
 	vb.add_child(ip_hint)
 
-	# 手机手柄二维码：四个手机轮流手输 IP 会毁掉体验，扫一下就进场
-	qr_box = HBoxContainer.new()
-	qr_box.add_theme_constant_override("separation", 14)
+	# 手机手柄二维码：四个手机轮流手输 IP 会毁掉体验，扫一下就进场。
+	# 尺寸很关键：屏幕对屏幕拍摄时，每个 QR 模块至少要 8px 才能稳定识别。
+	# v2 码是 25+8=33 个模块，所以 33*8 = 264px 是下限。
+	# 但面板总高有限，260px 在 720p 下既能保证模块 ~8px，又不会把玩家列表挤出去。
+	qr_box = VBoxContainer.new()
+	qr_box.add_theme_constant_override("separation", 4)
 	qr_box.visible = false
+	qr_box.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
 	vb.add_child(qr_box)
 
 	qr_view = QrView.new()
-	qr_view.custom_minimum_size = Vector2(168, 168)
-	qr_view.size_flags_vertical = Control.SIZE_SHRINK_BEGIN
+	qr_view.custom_minimum_size = Vector2(260, 260)
+	qr_view.min_module_px = 7.5          # 260/33 ≈ 7.9px，贴近阈值但留余量
+	qr_view.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
 	qr_box.add_child(qr_view)
 
 	var qr_hint := Label.new()
-	qr_hint.text = "手机扫这个码\n直接打开手柄页面"
+	qr_hint.name = "QrHint"
+	qr_hint.text = "手机相机扫这个码"
 	qr_hint.add_theme_color_override("font_color", Color(1, 1, 1, 0.55))
-	qr_hint.add_theme_font_size_override("font_size", 13)
-	qr_hint.size_flags_vertical = Control.SIZE_SHRINK_BEGIN
+	qr_hint.add_theme_font_size_override("font_size", 12)
+	qr_hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	qr_box.add_child(qr_hint)
+
+	# 网络自检提示条：手机连不上时这是最直接的线索
+	diag_label = Label.new()
+	diag_label.visible = false
+	diag_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	diag_label.custom_minimum_size = Vector2(520, 0)
+	diag_label.add_theme_font_size_override("font_size", 13)
+	vb.add_child(diag_label)
 
 	players_box = VBoxContainer.new()
 	players_box.add_theme_constant_override("separation", 3)
@@ -290,8 +316,61 @@ func _on_host_pressed() -> void:
 			_set_status("房间已开。\n电脑联机：朋友填 %s:%d\n手机手柄：浏览器打开 http://%s:8080"
 					% [net.my_ip_hint(), int(port_edit.value),
 					   net.my_ip_hint()])
+			# 手机连不上最常见的原因是防火墙/网络类型，开服时顺手查一遍
+			_run_net_diag()
+			_refresh_players()
+			_refresh_diag()
 		else:
 			_set_status("房间已开（手机手柄启动失败，端口 8080/8081 可能被占用）")
+
+
+## 检查防火墙与网络类型。公用网络下 Windows 会静默丢掉手机的所有入站包，
+## 表现就是"扫码没反应"，所以这个必须主动提示，不能让用户去猜。
+func _run_net_diag() -> void:
+	var diag: Dictionary = NetDiag.diagnose([8080, 8081])
+	net_diag_level = int(diag.level)
+	net_diag_text = "%s\n%s" % [diag.title, diag.detail]
+
+	if int(diag.level) == NetDiag.Level.OK:
+		net_diag_level = 0
+		return
+
+	# 先尝试自动放行（需要管理员权限；失败就降级成提示）
+	var opened := NetDiag.try_open_firewall([8080, 8081])
+
+	if int(diag.level) == NetDiag.Level.ERROR:
+		# 公用网络：即使规则加上了，Public profile 仍可能拦。尝试切专用。
+		var ifaces: Array = _public_aliases()
+		var switched := false
+		for a in ifaces:
+			if NetDiag.try_set_private(str(a)):
+				switched = true
+		if switched:
+			net_diag_level = 0
+			net_diag_text = "已自动把网络切到「专用」，手机现在应该能连上了。"
+			if not opened:
+				NetDiag.try_open_firewall([8080, 8081])
+		elif opened:
+			net_diag_level = 1
+			net_diag_text = "已放行端口，但网络仍是「公用」。若手机连不上，请手动改为「专用」。"
+		else:
+			net_diag_text += "\n\n自动配置失败（需要管理员权限）。请以管理员身份打开 PowerShell 执行：\n" \
+					+ str(diag.fix_command)
+	else:
+		if opened:
+			net_diag_level = 0
+			net_diag_text = "已放行端口 8080/8081。"
+		else:
+			net_diag_text += "\n\n需要管理员权限才能自动放行。请以管理员身份执行：\n" \
+					+ str(diag.fix_command)
+
+
+func _public_aliases() -> Array:
+	var out := []
+	for p in NetDiag._connection_profiles():
+		if p.category == "Public":
+			out.append(p.alias)
+	return out
 
 
 func _on_join_pressed() -> void:
@@ -369,14 +448,36 @@ func _show_qr(url: String) -> void:
 		push_warning("二维码生成失败：%s" % url)
 
 
+## 把网络自检结果显示到大厅
+func _refresh_diag() -> void:
+	if diag_label == null:
+		return
+	if net_diag_text.is_empty():
+		diag_label.visible = false
+		return
+	diag_label.visible = true
+	diag_label.text = net_diag_text
+	if net_diag_level >= 2:
+		diag_label.add_theme_color_override("font_color", Color("ef5350"))
+	elif net_diag_level == 1:
+		diag_label.add_theme_color_override("font_color", Color("ffb300"))
+	else:
+		diag_label.add_theme_color_override("font_color", Color("8bc34a"))
+
+
 func _on_lobby_changed(_players: Dictionary) -> void:
 	_refresh_players()
 	if net.mode == Net.Mode.HOST:
 		var ip := net.my_ip_hint()
+		var all := net.all_ip_hints()
 		ip_hint.text = "电脑联机：%s:%d\n手机手柄：http://%s:8080" % [
 			ip, int(port_edit.value), ip]
+		# 本机有多个网卡时都列出来，避免扫了连不上却不知道换哪个
+		if all.size() > 1:
+			ip_hint.text += "\n其它可用地址：" + ", ".join(all)
 		start_btn.disabled = net.players.is_empty() and phone_hub.pad_count() == 0
 		_show_qr("http://%s:8080" % ip)
+		_refresh_diag()
 	elif net.mode == Net.Mode.CLIENT:
 		ip_hint.text = "已连接主机，等待房主开始"
 
