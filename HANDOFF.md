@@ -2,7 +2,7 @@
 
 > **给接手这个项目的模型/开发者看的。**
 > 本文档描述的是**经实测验证的当前状态**，不是计划。
-> 最后验证时间：2026-12-14，全量测试 7/7 通过。
+> 最后验证时间：2026-12-14，全量测试 **9/9 通过**。
 >
 > 先读本文档，再读 `README.md`（README 面向玩家和设计说明，本文档面向实现者）。
 
@@ -11,7 +11,9 @@
 ## 0. 一句话现状
 
 **已有一个可玩的局域网 4 人坦克对战原型，联机同步正确性经过多进程实测验证。**
-下一步计划是**手机当手柄（http:// + WebSocket）**，目前**一行代码都还没写**。
+**手机当手柄（HTTP + WebSocket 虚拟摇杆）已实现并通过端到端验证**，但**还没有在真实手机上测过**。
+
+下一步：真机验证 + 接入 QR 码 + 音效。
 
 ---
 
@@ -74,7 +76,24 @@
 
 含视觉插值、命中闪烁、无敌护盾、HUD。
 
-### 2.5 测试（`tests/`，7 个场景全部通过）
+### 2.5 手机手柄 `scripts/phone/` + `phone/index.html`（已实现，**未在真机验证**）
+
+定位：**手机是"输入设备"，不是"游戏客户端"**。手机不跑 sim、不参与 tick 对齐、不进 `net.gd`，
+只把 `{fwd, turn, fire}` 送到主机，主机直接喂给 `sim.push_input()`。
+**推论：手机方案零确定性风险**；手机断线只是"该 pid 没输入"，现有垫空帧逻辑天然兜住。
+
+| 文件 | 作用 |
+|---|---|
+| `scripts/phone/phone_hub.gd` | 总入口：`start() / poll(delta) / active_pids() / get_input(pid)` |
+| `scripts/phone/http_server.gd` | 8080，只服务 `res://phone/index.html` 一个文件，无目录映射 |
+| `scripts/phone/ws_server.gd` | 8081，WebSocket 接入、4 个槽位、token 重连、静默归零 |
+| `phone/index.html` | 单文件页面，动态原点摇杆 + 开火键 + 信号条 |
+
+- 手机 pid 固定 **1001–1004**，与 ENet 的随机 32 位 unique id 天然隔离
+- 主机开服时自动启动手机服务；`main.gd` 的 `_process` **每帧都泵 phone_hub**（不在对局也要泵）
+- 主机主循环里，手机输入与本机输入一样提前 `INPUT_DELAY` 生效
+
+### 2.6 测试（`tests/`，**9 个场景全部通过**）
 
 ```powershell
 cd D:\GameDev2
@@ -90,23 +109,63 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_all_tests.ps1
 | `lan-drop` | 同上 | 3 人开局，1 人在 tick 250 掉线，**剩下的人必须不分叉** |
 | `live-2p` | `live_main.gd` | 跑真实 `Main.tscn`（含大厅 UI + Input 模拟按键）1500 tick |
 | `live-3p` | 同上 | 同上，3 人 |
+| `phone-link` | `phone_test_main.gd` | HTTP 页面下发、路径穿越 404、pid 分配、输入解码、满房拒绝、静默归零 |
+| `phone-e2e` | `phone_e2e_main.gd` | **真实 `Main.tscn` + 模拟手机**，验证手机输入真的驱动了坦克（实测移动 51.4px） |
 
-**最近一次实测结果**：`ALL SCENARIOS PASSED`（7/7）。
+**最近一次实测结果**：`ALL SCENARIOS PASSED`（9/9）。
+
+**关于偶发失败**：多进程场景偶尔因上一场景进程未完全释放端口而失败。
+`run_all_tests.ps1` 里对这类场景做了**一次重试**（`Run-ScenarioRetry`）——
+真分叉重试也必然失败，所以这不会掩盖真问题。
 
 **单独跑的入口约定**（这个很容易踩）：
-- `test_sim.gd` / `test_maps.gd` / `net_test_main.gd` / `live_main.gd` 是 **`extends SceneTree`** 的入口脚本
-- `net_runner_node.gd` / `live_runner_node.gd` / `shot_node.gd` 是 **`extends Node`** 的实现，由前者挂到 `root` 下
-- **不要把它们混用**——`--script` 只接受 `SceneTree`/`MainLoop` 子类
+- `extends SceneTree` 的入口脚本：`test_sim.gd` / `test_maps.gd` / `net_test_main.gd` / `live_main.gd` / `phone_test_main.gd` / `phone_e2e_main.gd` / `shot_main.gd`
+- `extends Node` 的实现：`net_runner_node.gd` / `live_runner_node.gd` / `phone_test.gd` / `phone_e2e.gd` / `shot_node.gd`
+- **不要混用**——`--script` 只接受 `SceneTree`/`MainLoop` 子类
 
 ---
 
 ## 3. 未完成 / 待办
 
-### 3.1 【下一步】手机当手柄 —— 完全未开始
+### 3.1 手机手柄：已实现，待真机验证
+
+**代码已完成并通过自动化测试**（`phone-link` + `phone-e2e`）。
+剩下的是**只有真机才能验证的事**，按优先级：
+
+1. **真机连通性**（最高优先级，也最可能出问题）
+   - 手机和 PC 必须在**同一个普通 WiFi**，不能是访客网络（访客网络普遍开 AP 隔离）
+   - Windows 首次监听会弹防火墙，选"允许专用网络"；没弹就手动放行 8080/8081
+   - 排查顺序：先在 PC 上开 `http://127.0.0.1:8080`，PC 能开而手机不能 ⇒ 纯网络问题
+
+2. **手感调参**（自动化测不了）
+   - 摇杆：`DEADZONE_ENTER 0.15` / `DEADZONE_EXIT 0.10`（迟滞）、`STICK_R_RATIO 0.28`
+   - 若"转向太飘"，先调 `DEADZONE_ENTER`，再考虑给摇杆加平方曲线
+   - `INPUT_DELAY` 现在是 `4` tick（≈67ms），**手机场景建议提到 6–8**（100–133ms）
+
+3. **防息屏（已知短板）**
+   - `navigator.wakeLock` 在 `http://` 下不可用（需要安全上下文）
+   - 当前只做了轻量降级（呼吸动画），**没有真正的防息屏**
+   - 若真机测试确认会黑屏：引入 NoSleep 方案（循环播放极小静音 webm，base64 内联或静态文件）
+   - 这是目前手机方案**最可能影响体验的缺口**
+
+4. **QR 码**（体验杀手级）
+   四个手机轮流输 `192.168.x.x:8080` 会毁掉体验。把它画在大屏上，手机扫一下进场。
+   GDScript 无内置 QR，需自带实现（version 2–3 约三五百行）。
+
+5. **多机压力**：4 台手机同 AP 时，2.4GHz 会明显拥塞；能上 5GHz 就上。
+
+### 3.2 其他未做的事情
+
+- **音效**：完全没有（开火/命中/爆炸），性价比最高的下一步
+- **手感打磨**：炮塔独立转向、命中顿帧、屏幕震动（`arena_view.add_shake()` 已预留但未接入）
+- **公网支持**：现在是严格重放，无回滚，公网会有明显延迟
+- **主机迁移**：主机掉线 = 游戏结束
+- **导出**：未做导出配置。⚠️ 注意 `phone/index.html` 需要加进「导出 → 资源 → 非资源文件过滤器」的 `*.html`，否则编辑器能跑、导出后 404
 
 **目标**：手机浏览器打开 `http://<PC-IP>:8080`，用虚拟摇杆控制坦克，走 WiFi 回传输入。
 
-**当前状态：`scripts/phone/` 目录不存在，`phone/index.html` 不存在，`main.gd` 和 `net.gd` 里没有任何手机相关代码。**
+**当前状态：已实现并通过自动化测试**（见 §2.5 / §2.6）。以下设计说明保留，用于解释实现决策。
+**尚未在真实手机上验证过**，见 §3.1 的真机清单。
 
 设计已经讨论定稿，要点如下（详见对话记录，关键决策已固化在此）：
 
@@ -317,6 +376,39 @@ func poll(delta):
 `net_test_main.gd` 的主机会一直等 `players.size() >= min_players`。已在 `net_runner_node.gd`
 加了 `TIMEOUT_SECONDS = 60` 兜底。**新写测试脚本记得也加超时。**
 
+### 坑 9：`StreamPeerTCP` 连接未成立时 `put_data` 会静默丢数据
+
+实测：`connect_to_host()` 之后**立刻** `put_data()`，客户端 status 显示已连接，但服务端
+`get_available_bytes()` 永远是 0。必须等到 `get_status() == STATUS_CONNECTED` 再写。
+写了 7 轮才定位到——这个 bug 的表现是"HTTP 返回 0 字节"，极像服务端逻辑错误。
+
+### 坑 10：写完响应立刻 `disconnect_from_host()` 会丢掉未刷出的数据
+
+HTTP 服务回包后立即断开，客户端收到 0 字节。要**让连接活到客户端自己关**或加 linger
+（`http_server.gd` 里是 `DONE_LINGER_MS = 800`）。
+同理，WebSocket 回 `busy` 后立刻 `close()` 会导致客户端收不到那条消息。
+
+### 坑 11：`WebSocketPeer` 不 `poll()` 就读不到包
+
+数据到达本地缓冲后，不调用 `poll()` 不会出现在 `get_available_packet_count()` 里。
+测试里读消息前必须先 poll，否则永远读到 0 条。
+
+### 坑 12：`.ps1` 脚本必须是纯 ASCII
+
+PowerShell 5.1 用系统 ANSI 代码页读 `.ps1`。实测：脚本里的中文注释被读成乱码后，
+**`#` 注释行把下一行代码吞掉了**，报错指向一个完全无关的 `}`。
+`run_all_tests.ps1` 现在强制 ASCII-only，别往里加中文。
+
+### 坑 13：GDScript 里 `{..., "n": _seq++}` 不是合法表达式
+
+字典字面量里不能做自增。要拆成两步：先构造字典，再 `_seq += 1`。
+
+### 坑 14：多进程测试会因端口/句柄未释放而偶发失败
+
+上一场景的 Godot 进程刚退出，下一场景的客户端就连不上。
+`run_all_tests.ps1` 的 `Run-ScenarioRetry` 会重试一次（换端口）——
+真分叉重试必然还失败，所以不会掩盖真问题。
+
 ---
 
 ## 6. 快速恢复上下文（冷启动清单）
@@ -329,14 +421,14 @@ func poll(delta):
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_all_tests.ps1
    ```
-   期望 `ALL SCENARIOS PASSED`（7/7，约 3-5 分钟）
+   期望 `ALL SCENARIOS PASSED`（9/9，约 5-8 分钟）
 4. 看一眼运行时画面（可选）：
    ```powershell
    & 'D:\Godot\Godot_v4.7.2-stable_win64_console.exe' --path D:\GameDev2 --script res://tests/shot_main.gd -- D:/GameDev2/shots
    ```
    会生成 `shots/01_lobby.png`、`02_arena.png`、`03_action.png`
-5. 确认要做的事：**当前待办是 §3.1 手机手柄**，按那里的 6 步顺序推进
-6. 动手前先 `git init` + 提交一次基线
+5. 确认要做的事：**当前待办是 §3.1 手机手柄真机验证**（代码已完成，缺真机确认）
+6. 仓库已在 `https://github.com/rileyhe0523/DevProject2`（分支 `main`）
 
 ---
 
@@ -348,17 +440,23 @@ func poll(delta):
 | `scenes/Main.tscn` | - | 唯一场景（Control 根） | 稳定 |
 | `scripts/sim.gd` | 511 | **确定性模拟（核心）** | 稳定，勿轻改 |
 | `scripts/net.gd` | 286 | ENet 联机层 | 稳定 |
-| `scripts/main.gd` | 531 | 大厅 UI + 主循环 | 稳定（含测试钩子） |
+| `scripts/main.gd` | 588 | 大厅 UI + 主循环 + 手机接入 | 稳定（含测试钩子） |
 | `scripts/arena_view.gd` | 211 | 渲染层 | 可自由改 |
+| `scripts/phone/phone_hub.gd` | 119 | 手机手柄总入口 | 已完成，待真机 |
+| `scripts/phone/http_server.gd` | 183 | 8080 静态页面服务 | 已完成，待真机 |
+| `scripts/phone/ws_server.gd` | 353 | 8081 WebSocket + 槽位管理 | 已完成，待真机 |
+| `phone/index.html` | 484 | 手机页面（摇杆/开火/信号条） | 已完成，待真机 |
 | `tests/test_sim.gd` | 136 | 逻辑确定性测试 | 稳定 |
 | `tests/test_maps.gd` | 73 | 200 种子地图检查 | 稳定 |
 | `tests/net_test_main.gd` | 15 | headless 联机入口（SceneTree） | 稳定 |
 | `tests/net_runner_node.gd` | 145 | headless 联机 Bot（Node） | 稳定 |
 | `tests/live_main.gd` | 13 | 真实场景入口（SceneTree） | 稳定 |
 | `tests/live_runner_node.gd` | 118 | 真实场景 Bot（Node） | 稳定 |
+| `tests/phone_test_main.gd` | 10 | 手机链路入口（SceneTree） | 稳定 |
+| `tests/phone_test.gd` | 356 | 手机链路测试（Node） | 稳定 |
+| `tests/phone_e2e_main.gd` | 10 | 手机端到端入口（SceneTree） | 稳定 |
+| `tests/phone_e2e.gd` | 133 | 手机端到端（Node） | 稳定 |
 | `tests/shot_main.gd` | 10 | 截图入口（SceneTree） | 稳定 |
 | `tests/shot_node.gd` | 36 | 截图实现（Node） | 稳定 |
-| `tests/run_all_tests.ps1` | 115 | 测试总入口 | 稳定 |
+| `tests/run_all_tests.ps1` | 138 | 测试总入口（ASCII-only） | 稳定 |
 | `README.md` | - | 玩家向说明 + 设计思路 | 稳定 |
-| **`scripts/phone/*`** | **0** | **手机手柄（未创建）** | **待做** |
-| **`phone/index.html`** | **0** | **手机页面（未创建）** | **待做** |

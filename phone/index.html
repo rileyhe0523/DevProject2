@@ -1,0 +1,496 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#10131a">
+<title>LAN Tank · 手柄</title>
+<style>
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{
+    margin:0;height:100%;overflow:hidden;
+    touch-action:none;              /* 禁滚动 / 双击缩放 */
+    overscroll-behavior:none;       /* 禁下拉刷新 */
+    user-select:none;-webkit-user-select:none;
+    background:#10131a;color:#e8eef7;
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;
+  }
+  #app{position:fixed;inset:0;display:flex;flex-direction:column}
+
+  /* ---- 顶部状态条 ---- */
+  #bar{
+    display:flex;align-items:center;gap:8px;
+    padding:8px 12px;font-size:13px;
+    background:#161b26;border-bottom:1px solid #232a38;
+    flex:0 0 auto;
+  }
+  #dot{width:9px;height:9px;border-radius:50%;background:#555;flex:0 0 auto}
+  #dot.on{background:#4caf50;box-shadow:0 0 6px #4caf50}
+  #dot.warn{background:#ffb300;box-shadow:0 0 6px #ffb300}
+  #dot.bad{background:#e53935;box-shadow:0 0 6px #e53935}
+  #who{font-weight:600}
+  #swatch{width:12px;height:12px;border-radius:3px;background:#4fc3f7;flex:0 0 auto}
+  #stat{margin-left:auto;font-variant-numeric:tabular-nums;opacity:.75;font-size:12px}
+  #bars{display:flex;gap:2px;align-items:flex-end;height:14px}
+  #bars i{width:3px;background:#3a4459;border-radius:1px;height:4px}
+
+  /* ---- 主区域 ---- */
+  #main{position:relative;flex:1 1 auto}
+
+  #stick{
+    position:absolute;inset:0;
+    touch-action:none;
+  }
+  #base{
+    position:absolute;width:0;height:0;
+    border-radius:50%;
+    border:2px solid rgba(120,160,220,.30);
+    background:rgba(70,100,150,.12);
+    transform:translate(-50%,-50%);
+    pointer-events:none;
+    opacity:0;
+    transition:opacity .15s;
+  }
+  #knob{
+    position:absolute;width:56px;height:56px;
+    border-radius:50%;
+    background:radial-gradient(circle at 35% 30%, #6fb4ee, #2b6fa8);
+    box-shadow:0 2px 10px rgba(0,0,0,.5);
+    transform:translate(-50%,-50%);
+    pointer-events:none;
+    opacity:0;
+    transition:opacity .15s;
+  }
+  #base.show,#knob.show{opacity:1}
+
+  #fire{
+    position:absolute;right:18px;bottom:22px;
+    width:104px;height:104px;border-radius:50%;
+    background:radial-gradient(circle at 35% 30%, #ff8a65, #c1440e);
+    box-shadow:0 3px 14px rgba(0,0,0,.55), inset 0 -3px 10px rgba(0,0,0,.3);
+    display:flex;align-items:center;justify-content:center;
+    font-weight:700;font-size:16px;letter-spacing:1px;
+    color:#fff;text-shadow:0 1px 2px rgba(0,0,0,.4);
+    touch-action:none;
+    transition:transform .06s;
+  }
+  #fire.down{transform:scale(.93)}
+
+  #hint{
+    position:absolute;left:0;right:0;bottom:8px;text-align:center;
+    font-size:12px;opacity:.35;pointer-events:none;
+  }
+
+  /* ---- 覆盖层 ---- */
+  #overlay{
+    position:fixed;inset:0;background:rgba(10,13,20,.95);
+    display:flex;flex-direction:column;align-items:center;justify-content:center;
+    gap:14px;padding:24px;text-align:center;z-index:10;
+  }
+  #overlay.hide{display:none}
+  #ov-title{font-size:20px;font-weight:700}
+  #ov-msg{font-size:14px;opacity:.72;max-width:340px;line-height:1.55;word-break:break-all}
+  #ov-btn{
+    margin-top:6px;padding:12px 28px;border-radius:10px;border:none;
+    background:#2b6fa8;color:#fff;font-size:16px;font-weight:600;
+    touch-action:manipulation;
+  }
+  #ov-btn:active{background:#215a8a}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="bar">
+    <span id="dot"></span>
+    <span id="swatch"></span>
+    <span id="who">未连接</span>
+    <span id="stat">--</span>
+    <span id="bars"><i></i><i></i><i></i><i></i></span>
+  </div>
+  <div id="main">
+    <div id="stick">
+      <div id="base"></div>
+      <div id="knob"></div>
+    </div>
+    <div id="fire">开火</div>
+    <div id="hint">左半屏拖动 = 摇杆 · 右下角 = 开火</div>
+  </div>
+</div>
+
+<div id="overlay">
+  <div id="ov-title">连接中…</div>
+  <div id="ov-msg">正在连接主机</div>
+  <button id="ov-btn" style="display:none">重试</button>
+</div>
+
+<script>
+(function(){
+"use strict";
+
+// ------------------------------------------------------------------
+// 常量（需与 scripts/phone/ws_server.gd 保持一致）
+// ------------------------------------------------------------------
+var WS_PORT = 8081;
+var SEND_HZ = 30;
+
+var DEADZONE_ENTER = 0.15;   // 迟滞：离开死区需要超过这个值
+var DEADZONE_EXIT  = 0.10;   // 迟滞：进入死区需要低于这个值
+var STICK_R_RATIO  = 0.28;
+var BTN_FIRE = 1;
+
+var COLORS = ['#4fc3f7','#ff8a65','#aed581','#ba68c8'];
+
+// ------------------------------------------------------------------
+// 元素
+// ------------------------------------------------------------------
+function $(id){ return document.getElementById(id); }
+var elDot     = $('dot'),
+    elWho     = $('who'),
+    elStat    = $('stat'),
+    elSwatch  = $('swatch'),
+    elBars    = $('bars'),
+    elStick   = $('stick'),
+    elBase    = $('base'),
+    elKnob    = $('knob'),
+    elFire    = $('fire'),
+    elOverlay = $('overlay'),
+    elOvTitle = $('ov-title'),
+    elOvMsg   = $('ov-msg'),
+    elOvBtn   = $('ov-btn');
+
+// ------------------------------------------------------------------
+// 状态
+// ------------------------------------------------------------------
+var ws = null;
+var connected = false;
+var myPid = 0, mySlot = -1, myName = '', myColor = COLORS[0];
+
+var seq = 0;                 // 状态包序号
+var eventCount = 0;          // 一次性事件累计计数（开火）
+var ax = 0, ay = 0;          // -1..1
+var fireHeld = false;
+
+var baseX = 0, baseY = 0, stickR = 100;
+var stickActive = false, stickPointerId = null;
+
+var retryTimer = null, retryDelay = 500;
+var lastRtt = -1, lastAge = 0;
+
+// ------------------------------------------------------------------
+// 几何
+// ------------------------------------------------------------------
+function layout(){
+  var r = elStick.getBoundingClientRect();
+  stickR = Math.min(r.width, r.height) * STICK_R_RATIO;
+  if(!stickActive){
+    baseX = r.width * 0.30;      // 默认基点：左侧偏下，符合拇指自然位置
+    baseY = r.height * 0.62;
+  }
+  elBase.style.width  = (stickR*2)+'px';
+  elBase.style.height = (stickR*2)+'px';
+  elBase.style.left   = baseX+'px';
+  elBase.style.top    = baseY+'px';
+  elKnob.style.left   = baseX+'px';
+  elKnob.style.top    = baseY+'px';
+}
+window.addEventListener('resize', layout);
+window.addEventListener('orientationchange', function(){ setTimeout(layout, 150); });
+
+// ------------------------------------------------------------------
+// 摇杆
+// ------------------------------------------------------------------
+function showStick(on){
+  elBase.classList.toggle('show', on);
+  elKnob.classList.toggle('show', on);
+}
+
+function moveStick(x, y){
+  var dx = x - baseX, dy = y - baseY;
+  var m = Math.sqrt(dx*dx + dy*dy);
+
+  // 1) 视觉上把摇杆头限幅在圆内
+  var cx = dx, cy = dy;
+  if(m > stickR && m > 0){ cx = dx * stickR / m; cy = dy * stickR / m; }
+
+  // 2) 归一化幅度 0..1（有迟滞，避免临界点抖动刷包）
+  var n = (m > 0 ? Math.min(m, stickR) : 0) / stickR;
+  var threshold = stickActive ? DEADZONE_EXIT : DEADZONE_ENTER;
+  if(n < threshold){
+    n = 0;
+  }else{
+    // 径向死区重映射：把 [DEADZONE_ENTER,1] 拉伸回 [0,1]，不能只截断
+    n = (n - DEADZONE_ENTER) / (1 - DEADZONE_ENTER);
+    if(n < 0) n = 0;
+    if(n > 1) n = 1;
+  }
+
+  // 3) 方向不变，幅度用重映射后的值
+  var ux = m > 0 ? dx/m : 0;
+  var uy = m > 0 ? dy/m : 0;
+  ax = ux * n;
+  ay = uy * n;
+
+  elKnob.style.left = (baseX + cx)+'px';
+  elKnob.style.top  = (baseY + cy)+'px';
+}
+
+function resetStick(){
+  stickActive = false;
+  stickPointerId = null;
+  ax = 0; ay = 0;
+  showStick(false);
+  layout();
+}
+
+elStick.addEventListener('pointerdown', function(e){
+  if(stickPointerId !== null) return;        // 只认第一根手指
+  stickPointerId = e.pointerId;
+  stickActive = true;
+  try{ elStick.setPointerCapture(e.pointerId); }catch(err){}
+
+  var r = elStick.getBoundingClientRect();
+  // 动态原点：落点即基点
+  baseX = e.clientX - r.left;
+  baseY = e.clientY - r.top;
+  showStick(true);
+  moveStick(e.clientX - r.left, e.clientY - r.top);
+  e.preventDefault();
+}, {passive:false});
+
+elStick.addEventListener('pointermove', function(e){
+  if(e.pointerId !== stickPointerId) return;
+  var r = elStick.getBoundingClientRect();
+  moveStick(e.clientX - r.left, e.clientY - r.top);
+  e.preventDefault();
+}, {passive:false});
+
+function endStick(e){
+  if(e.pointerId !== stickPointerId) return;
+  resetStick();
+  e.preventDefault();
+}
+elStick.addEventListener('pointerup', endStick, {passive:false});
+elStick.addEventListener('pointercancel', endStick, {passive:false});      // iOS 打断
+elStick.addEventListener('lostpointercapture', endStick, {passive:false});
+
+// ------------------------------------------------------------------
+// 开火
+// ------------------------------------------------------------------
+elFire.addEventListener('pointerdown', function(e){
+  fireHeld = true;
+  eventCount++;
+  elFire.classList.add('down');
+  try{ elFire.setPointerCapture(e.pointerId); }catch(err){}
+  e.preventDefault();
+}, {passive:false});
+
+function fireEnd(e){
+  fireHeld = false;
+  elFire.classList.remove('down');
+  if(e && e.preventDefault) e.preventDefault();
+}
+elFire.addEventListener('pointerup', fireEnd, {passive:false});
+elFire.addEventListener('pointercancel', fireEnd, {passive:false});
+elFire.addEventListener('lostpointercapture', fireEnd, {passive:false});
+
+// 切后台 / 失焦必须清空所有按住状态，
+// 否则会出现"手指明明松了，坦克一直往前开"
+function clearAllInputs(){
+  fireHeld = false;
+  elFire.classList.remove('down');
+  resetStick();
+}
+document.addEventListener('visibilitychange', function(){
+  if(document.hidden) clearAllInputs();
+});
+window.addEventListener('blur', clearAllInputs);
+
+// ------------------------------------------------------------------
+// 发送
+// ------------------------------------------------------------------
+function send(obj){
+  if(ws && ws.readyState === 1){
+    try{ ws.send(JSON.stringify(obj)); }catch(e){}
+  }
+}
+
+function sendState(){
+  if(!connected) return;
+  var b = 0;
+  if(fireHeld) b |= BTN_FIRE;
+  send({
+    t: 's',
+    n: seq++,
+    ax: Math.round(ax * 100),
+    ay: Math.round(ay * 100),
+    b: b,
+    c: eventCount
+  });
+}
+setInterval(sendState, 1000 / SEND_HZ);      // 固定 30Hz，有没有变化都发
+
+// 真实 RTT：用客户端时间戳往返
+function sendPing(){
+  if(!connected) return;
+  send({ t:'ping', c: Date.now() });
+}
+setInterval(sendPing, 1000);
+
+// ------------------------------------------------------------------
+// 连接
+// ------------------------------------------------------------------
+function setDot(cls){ elDot.className = cls; }
+
+function setOverlay(title, msg, showBtn){
+  elOvTitle.textContent = title;
+  elOvMsg.textContent = msg;
+  elOvBtn.style.display = showBtn ? 'inline-block' : 'none';
+  elOverlay.classList.remove('hide');
+}
+function hideOverlay(){ elOverlay.classList.add('hide'); }
+
+function token(){
+  var t = null;
+  try{ t = localStorage.getItem('lantank_token'); }catch(e){}
+  if(!t){
+    // URL 参数优先（换了浏览器也能认回同一槽位）
+    var m = /[?&]t=([^&]+)/.exec(location.search);
+    if(m) t = decodeURIComponent(m[1]);
+  }
+  if(!t){
+    t = 'tk-' + Math.random().toString(36).slice(2,10) + Date.now().toString(36);
+  }
+  try{ localStorage.setItem('lantank_token', t); }catch(e){}
+  return t;
+}
+
+function connect(){
+  if(ws){ try{ ws.close(); }catch(e){} ws = null; }
+  connected = false;
+  setDot('');
+  setOverlay('连接中…', '正在连接 ' + location.hostname + ':' + WS_PORT, false);
+
+  var url = 'ws://' + location.hostname + ':' + WS_PORT;
+  try{
+    ws = new WebSocket(url);
+  }catch(e){
+    scheduleRetry('无法建立连接');
+    return;
+  }
+
+  ws.onopen = function(){
+    send({ t:'hello', token: token(), ver: 1 });
+  };
+
+  ws.onmessage = function(ev){
+    var m;
+    try{ m = JSON.parse(ev.data); }catch(err){ return; }
+
+    if(m.t === 'welcome'){
+      connected = true;
+      myPid  = m.pid;
+      mySlot = m.slot;
+      myName = m.name;
+      myColor = COLORS[(m.color|0) % COLORS.length] || COLORS[0];
+      elSwatch.style.background = myColor;
+      elWho.textContent = myName + ' · P' + myPid;
+      setDot('on');
+      hideOverlay();
+      layout();
+      retryDelay = 500;
+    }else if(m.t === 'busy'){
+      setDot('bad');
+      setOverlay('无法加入', m.reason || '手柄数量已达上限', true);
+    }else if(m.t === 'pong'){
+      if(m.c){
+        lastRtt = Date.now() - m.c;
+        updateStat();
+      }
+    }else if(m.t === 'stat'){
+      lastAge = m.age | 0;
+      updateStat();
+    }
+  };
+
+  ws.onclose = function(){
+    connected = false;
+    scheduleRetry('与主机断开');
+  };
+
+  ws.onerror = function(){ /* onclose 紧随其后，统一在那里处理 */ };
+}
+
+function scheduleRetry(reason){
+  setDot('bad');
+  if(retryTimer) return;
+  setOverlay('连接中断', reason + '，正在重试…', false);
+  retryTimer = setTimeout(function(){
+    retryTimer = null;
+    retryDelay = Math.min(retryDelay * 1.5, 3000);
+    connect();
+  }, retryDelay);
+}
+
+// 信号条：优先用真实 RTT，其次看服务端上报的数据新鲜度
+function updateStat(){
+  var rtt = lastRtt;
+  if(rtt >= 0){
+    elStat.textContent = rtt + 'ms';
+  }else{
+    elStat.textContent = '--';
+  }
+
+  var lvl = 4;
+  var worst = Math.max(rtt >= 0 ? rtt : 0, lastAge);
+  if(worst > 60 || lastAge > 250) lvl = 1;
+  else if(worst > 30 || lastAge > 150) lvl = 2;
+  else if(worst > 15 || lastAge > 80)  lvl = 3;
+
+  var items = elBars.getElementsByTagName('i');
+  for(var i=0;i<items.length;i++){
+    items[i].style.background = (i < lvl) ? '#4caf50' : '#3a4459';
+    items[i].style.height = (4 + i*2) + 'px';
+  }
+
+  if(!connected) setDot('bad');
+  else if(lvl <= 1) setDot('warn');
+  else setDot('on');
+}
+
+elOvBtn.addEventListener('click', function(){
+  retryDelay = 500;
+  connect();
+});
+
+// ------------------------------------------------------------------
+// 轻量防息屏提示（wakeLock 在 http:// 下不可用，见 HANDOFF.md）
+// ------------------------------------------------------------------
+(function(){
+  var el = document.getElementById('hint');
+  if(!el) return;
+  var up = true;
+  setInterval(function(){
+    if(document.hidden) return;
+    up = !up;
+    el.style.opacity = up ? '0.42' : '0.26';
+  }, 1200);
+})();
+
+// ------------------------------------------------------------------
+// 启动
+// ------------------------------------------------------------------
+layout();
+setTimeout(layout, 250);     // 等布局稳定后再算一次
+connect();
+
+// 回到前台时如果断着，立刻重连（不等退避定时器）
+document.addEventListener('visibilitychange', function(){
+  if(!document.hidden && !connected && !retryTimer){ connect(); }
+});
+
+})();
+</script>
+</body>
+</html>

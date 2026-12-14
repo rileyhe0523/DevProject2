@@ -1,7 +1,13 @@
-# Run all tests: deterministic sim + real multi-process LAN matches + disconnect tolerance.
+# Run all tests: deterministic sim, map sanity, real multi-process LAN matches,
+# disconnect tolerance, phone-link server, and phone end-to-end.
+#
 # Usage (from the project root):
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_all_tests.ps1
 # Optional: set $env:GODOT_BIN to your Godot 4 console executable.
+#
+# NOTE: This file is intentionally ASCII-only. PowerShell 5.1 reads .ps1 in the
+# system ANSI codepage, so non-ASCII comments get mangled and can swallow the
+# following line, producing bogus parse errors.
 
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
@@ -61,26 +67,64 @@ function Run-Scenario {
 
     $detail = ($hashes.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' '
     $script:results += [pscustomobject]@{ Name = $Name; Pass = $ok; Detail = $detail }
+    return $ok
 }
 
-Write-Host '=== 1/6 sim determinism ===' -ForegroundColor Yellow
+# Multi-process scenarios occasionally fail because the previous scenario's
+# processes have not fully released their ports/file handles yet. Retrying once
+# separates infrastructure flakiness from a genuine desync (a real desync fails
+# again deterministically).
+function Run-ScenarioRetry {
+    param(
+        [string]$Name, [int]$Port, [int]$Ticks, [int]$Players,
+        [bool]$DropLast = $false, [string]$Entry = 'res://tests/net_test_main.gd'
+    )
+    $ok = Run-Scenario -Name $Name -Port $Port -Ticks $Ticks -Players $Players -DropLast $DropLast -Entry $Entry
+    if ($ok) { return }
+
+    Write-Host "  retrying once (port/file-handle contention is a known flake)..." -ForegroundColor Yellow
+    Start-Sleep -Milliseconds 1500
+    $retry = Run-Scenario -Name "$Name-retry" -Port ($Port + 100) -Ticks $Ticks -Players $Players -DropLast $DropLast -Entry $Entry
+
+    $detail = 'failed twice'
+    if ($retry) { $detail = 'passed on retry' }
+    # Drop both the original entry and the retry's own entry, then record one result.
+    $script:results = @($script:results | Where-Object { $_.Name -ne $Name -and $_.Name -ne "$Name-retry" })
+    $script:results += [pscustomobject]@{ Name = $Name; Pass = $retry; Detail = $detail }
+}
+
+Write-Host '=== 1/9 sim determinism ===' -ForegroundColor Yellow
 $simOut = & $godot --headless --path $root --script res://tests/test_sim.gd 2>&1
 $simOut | Select-String 'PASSED|FAIL'
 $simOk = [bool]($simOut | Select-String 'ALL TESTS PASSED')
 $results += [pscustomobject]@{ Name = 'sim-determinism'; Pass = $simOk; Detail = '' }
 
 Write-Host ''
-Write-Host '=== 2/6 map sanity (200 seeds) ===' -ForegroundColor Yellow
+Write-Host '=== 2/9 map sanity (200 seeds) ===' -ForegroundColor Yellow
 $mapOut = & $godot --headless --path $root --script res://tests/test_maps.gd 2>&1
 $mapOut | Select-String 'ALL MAPS OK|FAILURES'
 $mapOk = [bool]($mapOut | Select-String 'ALL MAPS OK')
 $results += [pscustomobject]@{ Name = 'map-sanity'; Pass = $mapOk; Detail = '' }
 
-Run-Scenario -Name 'lan-2p'   -Port 9201 -Ticks 900  -Players 2
-Run-Scenario -Name 'lan-4p'   -Port 9202 -Ticks 900  -Players 4
-Run-Scenario -Name 'lan-drop' -Port 9203 -Ticks 900  -Players 3 -DropLast $true
-Run-Scenario -Name 'live-2p'  -Port 9210 -Ticks 1500 -Players 2 -Entry 'res://tests/live_main.gd'
-Run-Scenario -Name 'live-3p'  -Port 9211 -Ticks 1500 -Players 3 -Entry 'res://tests/live_main.gd'
+Run-ScenarioRetry -Name 'lan-2p'   -Port 9201 -Ticks 900  -Players 2
+Run-ScenarioRetry -Name 'lan-4p'   -Port 9202 -Ticks 900  -Players 4
+Run-ScenarioRetry -Name 'lan-drop' -Port 9203 -Ticks 900  -Players 3 -DropLast $true
+Run-ScenarioRetry -Name 'live-2p'  -Port 9210 -Ticks 1500 -Players 2 -Entry 'res://tests/live_main.gd'
+Run-ScenarioRetry -Name 'live-3p'  -Port 9211 -Ticks 1500 -Players 3 -Entry 'res://tests/live_main.gd'
+
+Write-Host ''
+Write-Host '=== 8/9 phone link (HTTP + WebSocket, no device needed) ===' -ForegroundColor Yellow
+$phoneOut = & $godot --headless --path $root --script res://tests/phone_test_main.gd 2>&1
+$phoneOut | Select-String 'ALL PHONE TESTS PASSED|FAILURES|FAIL:'
+$phoneOk = [bool]($phoneOut | Select-String 'ALL PHONE TESTS PASSED')
+$results += [pscustomobject]@{ Name = 'phone-link'; Pass = $phoneOk; Detail = '' }
+
+Write-Host ''
+Write-Host '=== 9/9 phone end-to-end (real Main.tscn + simulated phone) ===' -ForegroundColor Yellow
+$e2eOut = & $godot --headless --path $root --script res://tests/phone_e2e_main.gd 2>&1
+$e2eOut | Select-String 'PHONE E2E PASSED|FAIL|moved'
+$e2eOk = [bool]($e2eOut | Select-String 'PHONE E2E PASSED')
+$results += [pscustomobject]@{ Name = 'phone-e2e'; Pass = $e2eOk; Detail = '' }
 
 Write-Host ""
 Write-Host "================ SUMMARY ================" -ForegroundColor Yellow

@@ -14,12 +14,14 @@ extends Control
 const Sim := preload("res://scripts/sim.gd")
 const Net := preload("res://scripts/net.gd")
 const ArenaView := preload("res://scripts/arena_view.gd")
+const PhoneHub := preload("res://scripts/phone/phone_hub.gd")
 
 const TICK_DT := 1.0 / Sim.TICK_RATE
 
 var net: Net
 var sim: Sim
 var view: ArenaView
+var phone_hub: PhoneHub
 
 var arena_root: Node2D
 var lobby_panel: Control
@@ -55,6 +57,14 @@ func _ready() -> void:
 	net.input_received.connect(_on_input_received)
 	net.in_progress.connect(_on_net_in_progress)
 	net.request_lobby.connect(_on_net_request_lobby)
+
+	# 手机手柄总入口。手机是"输入设备"而不是"游戏客户端"：
+	# 它不跑 sim、不参与 tick 对齐，只把 {fwd, turn, fire} 送到主机。
+	# 因此手机方案不引入任何确定性风险。
+	phone_hub = PhoneHub.new()
+	phone_hub.pad_connected.connect(_on_phone_connected)
+	phone_hub.pad_disconnected.connect(_on_phone_disconnected)
+	phone_hub.log_message.connect(func(m): print("[phone] ", m))
 
 
 # ==========================================================================
@@ -253,8 +263,14 @@ func _set_status(msg: String) -> void:
 func _on_host_pressed() -> void:
 	if net.host_game(name_edit.text.strip_edges(), int(port_edit.value)):
 		start_btn.disabled = false
-		_set_status("房间已开。朋友填 %s:%d 加入，人齐了点「开始对局」。"
-				% [net.my_ip_hint(), int(port_edit.value)])
+		# 开服的同时把手机手柄服务也拉起来（手机只是输入设备，和 ENet 玩家并存）
+		var ok := phone_hub.start()
+		if ok:
+			_set_status("房间已开。\n电脑联机：朋友填 %s:%d\n手机手柄：浏览器打开 http://%s:8080"
+					% [net.my_ip_hint(), int(port_edit.value),
+					   net.my_ip_hint()])
+		else:
+			_set_status("房间已开（手机手柄启动失败，端口 8080/8081 可能被占用）")
 
 
 func _on_join_pressed() -> void:
@@ -273,10 +289,11 @@ func _on_solo_pressed() -> void:
 func _on_start_pressed() -> void:
 	if net.mode != Net.Mode.HOST:
 		return
-	if net.players.is_empty():
+	var total := net.players.size() + phone_hub.pad_count()
+	if total == 0:
 		_set_status("房间里还没有人")
 		return
-	# 种子由主机决定并下发，保证两端地图/出生点完全一致
+	# 种子由主机决定并下发，保证所有端地图/出生点完全一致
 	net.host_start_match(randi())
 
 
@@ -324,23 +341,47 @@ func _on_net_request_lobby() -> void:
 func _on_lobby_changed(_players: Dictionary) -> void:
 	_refresh_players()
 	if net.mode == Net.Mode.HOST:
-		ip_hint.text = "你的局域网地址：%s:%d" % [net.my_ip_hint(), int(port_edit.value)]
-		start_btn.disabled = net.players.is_empty()
+		var ip := net.my_ip_hint()
+		ip_hint.text = "电脑联机：%s:%d　　手机手柄：http://%s:8080" % [
+			ip, int(port_edit.value), ip]
+		start_btn.disabled = net.players.is_empty() and phone_hub.pad_count() == 0
 	elif net.mode == Net.Mode.CLIENT:
 		ip_hint.text = "已连接主机，等待房主开始"
+
+
+# --------------------------------------------------------------------------
+# 手机手柄事件
+# --------------------------------------------------------------------------
+
+func _on_phone_connected(slot: int, pid: int, pname: String) -> void:
+	_set_status("手机 %s 已连接（P%d）" % [pname, pid])
+	_refresh_players()
+	if net.mode == Net.Mode.HOST:
+		start_btn.disabled = false
+
+
+func _on_phone_disconnected(slot: int, pid: int) -> void:
+	_set_status("手机 P%d 已断开" % pid)
+	_refresh_players()
+	# 对局中掉线：sim 侧会按"无输入"处理，主机继续跑，不分叉
 
 
 func _refresh_players() -> void:
 	for c in players_box.get_children():
 		c.queue_free()
+
 	var plist := net.player_list()
-	if plist.is_empty():
+	var pad_n: int = phone_hub.pad_count() if phone_hub else 0
+	if plist.is_empty() and pad_n == 0:
 		return
+
 	var head := Label.new()
-	head.text = "房间内 %d/%d" % [plist.size(), Net.MAX_PLAYERS]
+	head.text = "房间内 %d/%d（电脑 %d · 手机 %d）" % [
+		plist.size() + pad_n, Net.MAX_PLAYERS + PhoneHub.MAX_PADS, plist.size(), pad_n]
 	head.add_theme_font_size_override("font_size", 13)
 	head.add_theme_color_override("font_color", Color(1, 1, 1, 0.45))
 	players_box.add_child(head)
+
 	for i in plist.size():
 		var p: Dictionary = plist[i]
 		var l := Label.new()
@@ -348,6 +389,17 @@ func _refresh_players() -> void:
 		l.text = "  P%d   %s%s" % [p.id, p.name, mine]
 		l.add_theme_color_override("font_color", Sim.TANK_COLORS[i % Sim.TANK_COLORS.size()])
 		players_box.add_child(l)
+
+	# 手机手柄单独列出，带上延迟，方便现场判断 WiFi 好不坏
+	if pad_n > 0 and phone_hub:
+		for slot in phone_hub.active_slots():
+			var info: Dictionary = phone_hub.slot_info(slot)
+			var l := Label.new()
+			l.text = "  P%d   %s（手机 %dms）" % [
+				info.pid, info.name, int(info.rtt)]
+			l.add_theme_color_override("font_color",
+				Sim.TANK_COLORS[int(info.color) % Sim.TANK_COLORS.size()])
+			players_box.add_child(l)
 
 
 # ==========================================================================
@@ -362,6 +414,10 @@ func _start_match(seed_value: int, plist: Array) -> void:
 	var ids: Array = []
 	for p in plist:
 		ids.append(p.id)
+	# 主机侧：把当前连着的手机手柄也纳入对局（手机 pid 是 1001..1004）
+	if net.mode == Net.Mode.HOST and phone_hub:
+		for pid in phone_hub.active_pids():
+			ids.append(pid)
 	if ids.is_empty():
 		ids = [0]
 
@@ -412,6 +468,11 @@ func _show_result(winner_id: int) -> void:
 # ==========================================================================
 
 func _process(delta: float) -> void:
+	# 手机手柄服务必须在**每一帧**都泵，不管当前在对局还是大厅。
+	# 它负责握手、心跳、超时归零；停了手机就会掉线。
+	if phone_hub and phone_hub.is_running():
+		phone_hub.poll(delta)
+
 	if sim == null:
 		return
 
@@ -478,6 +539,12 @@ func _step_host(delta: float) -> void:
 		# 本机输入提前 INPUT_DELAY 生效，和其它玩家看到的延迟量对齐
 		var lead: int = sim.tick + Sim.INPUT_DELAY
 		sim.push_input(net.local_id, lead, _local_input())
+
+		# 所有手机手柄：同样提前 INPUT_DELAY。
+		# 手机是"输入设备"，走的就是这个入口，不参与任何 tick 对齐。
+		if phone_hub and phone_hub.is_running():
+			for pid in phone_hub.active_pids():
+				sim.push_input(pid, lead, phone_hub.get_input(pid))
 
 		var t := sim.tick
 		if not sim.ready(t):
