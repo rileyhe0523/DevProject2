@@ -1,0 +1,25 @@
+# Godot 4 缓存与导入产物
+.godot/
+*.translation
+
+# 导出产物
+build/
+*.exe
+*.pck
+*.zip
+
+# 测试产生的日志（每次跑测试都会重新生成）
+tests/*.log
+tests/*.err
+tests/*.tmp
+
+# 系统 / 编辑器
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# Python（如果之后加工具脚本）
+__pycache__/
+*.pyc

@@ -1,0 +1,364 @@
+# 项目交接文档 (HANDOFF)
+
+> **给接手这个项目的模型/开发者看的。**
+> 本文档描述的是**经实测验证的当前状态**，不是计划。
+> 最后验证时间：2026-12-14，全量测试 7/7 通过。
+>
+> 先读本文档，再读 `README.md`（README 面向玩家和设计说明，本文档面向实现者）。
+
+---
+
+## 0. 一句话现状
+
+**已有一个可玩的局域网 4 人坦克对战原型，联机同步正确性经过多进程实测验证。**
+下一步计划是**手机当手柄（http:// + WebSocket）**，目前**一行代码都还没写**。
+
+---
+
+## 1. 环境
+
+| 项 | 值 |
+|---|---|
+| 项目根目录 | `D:\GameDev2` |
+| Godot | `D:\Godot\Godot_v4.7.2-stable_win64.exe`（编辑器） |
+| Godot 控制台版 | `D:\Godot\Godot_v4.7.2-stable_win64_console.exe`（跑 headless 测试用，**必须用这个，否则看不到输出**） |
+| 渲染器 | GL Compatibility |
+| 语言 | 纯 GDScript，无第三方依赖 |
+| 版本控制 | **没有 git 仓库**（`git init` 尚未执行） |
+
+> ⚠️ 没有版本控制。动手前建议先 `git init` + 首次提交，否则改坏了没法回退。
+
+---
+
+## 2. 已完成（附验证方式）
+
+### 2.1 确定性战斗模拟 `scripts/sim.gd`（511 行）
+
+纯逻辑，不碰节点/渲染/网络。**这是整个联机正确性的唯一真相来源。**
+
+- 固定 60Hz tick，`TICK_RATE = 60`
+- 坦克：转向 + 前后移动（非平移）、HP 100、弹药 5 发、装填 0.55s、弹药回复 3.2s/发
+- 子弹：速度 620、伤害 34、**反弹 2 次**、寿命 1.9s
+- 回合：先到 15 杀 或 180 秒
+- 地图：按种子生成，**中心对称**（180° 旋转对称，非镜像）
+
+**确定性保障手段**（改动时必须保持）：
+- 所有浮点经 `_q()` 量化到 1/64
+- 输入量化到 `-1 / 0 / 1` 三档（`_quantize_axis`）
+- 随机只用 `RandomNumberGenerator` + 显式 seed
+
+**状态指纹**：`state_hash()` —— 所有同步测试都靠它。
+
+### 2.2 联机层 `scripts/net.gd`（286 行）
+
+架构：**主机权威 + 确定性锁步（Host-Authoritative Lockstep）**
+
+- `ENetMultiplayerPeer`，默认端口 `8910`，`MAX_PLAYERS = 4`
+- RPC 通道分工：
+  - `_c2s_hello` / `_c2s_input` / `_s2c_lobby` / `_s2c_start` / `_s2c_tick` / `_s2c_match_finished` / `_s2c_back_to_lobby` / `_s2c_in_progress`
+- **tick 包必须用 `reliable`**（见 §5 教训 1，不可改回 unreliable）
+- 主机永不等待：某玩家该 tick 没包就垫"无输入"继续跑
+- 客户端不做本地预测，只重放主机下发的输入
+
+### 2.3 主控制器 `scripts/main.gd`（531 行）
+
+- 大厅 UI（开服 / 加入 / 单人练习 / 开始对局）
+- 三态主循环：`OFFLINE` / `HOST` / `CLIENT`
+- 测试钩子 `freeze_at_tick`：主循环精确停在指定 tick（见 §5 教训 5）
+
+**主机的顺序不能动**：`取输入快照 → sim.step() → 广播快照`。顺序错了客户端会错一帧。
+
+### 2.4 渲染层 `scripts/arena_view.gd`（211 行）
+
+**只读 sim 状态**，绝不修改。改画面不会破坏同步。
+
+含视觉插值、命中闪烁、无敌护盾、HUD。
+
+### 2.5 测试（`tests/`，7 个场景全部通过）
+
+```powershell
+cd D:\GameDev2
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_all_tests.ps1
+```
+
+| 场景 | 文件 | 内容 |
+|---|---|---|
+| `sim-determinism` | `test_sim.gd` | 同输入两遍模拟、乱序 push、子弹不出界、击杀计分、出生点对称 |
+| `map-sanity` | `test_maps.gd` | **200 个种子**检查：掩体不重叠、出生点不卡墙、180° 对称 |
+| `lan-2p` | `net_test_main.gd` | 2 个真实进程 900 tick |
+| `lan-4p` | 同上 | 4 个真实进程 900 tick |
+| `lan-drop` | 同上 | 3 人开局，1 人在 tick 250 掉线，**剩下的人必须不分叉** |
+| `live-2p` | `live_main.gd` | 跑真实 `Main.tscn`（含大厅 UI + Input 模拟按键）1500 tick |
+| `live-3p` | 同上 | 同上，3 人 |
+
+**最近一次实测结果**：`ALL SCENARIOS PASSED`（7/7）。
+
+**单独跑的入口约定**（这个很容易踩）：
+- `test_sim.gd` / `test_maps.gd` / `net_test_main.gd` / `live_main.gd` 是 **`extends SceneTree`** 的入口脚本
+- `net_runner_node.gd` / `live_runner_node.gd` / `shot_node.gd` 是 **`extends Node`** 的实现，由前者挂到 `root` 下
+- **不要把它们混用**——`--script` 只接受 `SceneTree`/`MainLoop` 子类
+
+---
+
+## 3. 未完成 / 待办
+
+### 3.1 【下一步】手机当手柄 —— 完全未开始
+
+**目标**：手机浏览器打开 `http://<PC-IP>:8080`，用虚拟摇杆控制坦克，走 WiFi 回传输入。
+
+**当前状态：`scripts/phone/` 目录不存在，`phone/index.html` 不存在，`main.gd` 和 `net.gd` 里没有任何手机相关代码。**
+
+设计已经讨论定稿，要点如下（详见对话记录，关键决策已固化在此）：
+
+#### 架构定性（最重要）
+
+> **手机是"输入设备"，不是"游戏客户端"。**
+
+- 手机**不进 `net.gd`**、不跑 sim、不参与 tick 对齐
+- 手机只产生 `{fwd, turn, fire}` 并送到主机
+- 主机把它当"一个本地手柄"，直接进 `sim.push_input()`
+- **pid 用 1001–1004**，与 ENet 的随机 32 位 unique id 隔离
+- **推论：手机方案零确定性风险**，断线只是"该 pid 没输入"，现有垫空帧逻辑天然兜住
+
+#### 模块划分
+
+```
+scripts/phone/
+├─ http_server.gd    静态页面服务（只读 res://phone/index.html）
+├─ ws_server.gd      WebSocket 接入 + 每手柄状态表
+└─ phone_hub.gd      对外只暴露 poll(每帧) / get_input(pid)
+phone/index.html     单文件，内联 CSS/JS，目标 <20KB
+```
+
+`main.gd` 主机分支追加：
+
+```gdscript
+sim.push_input(net.local_id, lead, _local_input())          # 键盘玩家
+for pid in phone_hub.active_pids():                          # 手机玩家
+    sim.push_input(pid, lead, phone_hub.get_input(pid))
+```
+
+#### 端口
+
+- **HTTP 页面 `8080`，WebSocket `8081`**，两个端口
+- 必须绑 `0.0.0.0`（绑 127.0.0.1 手机连不上）
+- 不合并单端口的原因：`WebSocketPeer.accept_stream()` 会自己读握手，而 `StreamPeerTCP` 没有 peek，**没法先判断再分发**。单端口需要手写 WS 握手 + 帧解析（约 300 行），v1 不值得
+
+#### 协议（JSON 文本帧，v1）
+
+| 方向 | 类型 | 内容 |
+|---|---|---|
+| C→S | `hello` | `{"t":"hello","token":"...","ver":1}` |
+| S→C | `welcome` | `{"t":"welcome","pid":1001,"slot":0,"name":"P1","color":0}` |
+| S→C | `busy` | 房满 / 对局中 |
+| C→S | `s` | `{"t":"s","n":1234,"ax":-72,"ay":15,"b":1,"c":3}` |
+| S→C | `stat` | `{"t":"stat","rtt":4,"age":12}`，1Hz |
+| 双向 | `ping`/`pong` | 测 RTT |
+
+字段含义：`n` 序号（**只认 `n > last_n`**）、`ax/ay` 整数 `-100..100`、`b` 按钮位掩码、`c` 按键计数。
+
+#### 三个关键设计决策（别简化掉）
+
+1. **状态包 vs 事件包是两种语义**
+   - 状态包（摇杆、按住）：最新覆盖旧值，丢了无所谓，**30Hz 固定发送**（不管有没有变化）
+   - 事件包（冲刺、确认）：必须可靠，用**累加计数**而不是布尔位
+   - 原因：手机 30Hz、主机 60Hz，**一次 20ms 快速点击可能落在两个包之间**。计数法天然免疫，还不需要可靠通道
+   - 例外：坦克的 `fire` 是电平语义（按住连发），**不需要计数**
+
+2. **输入分辨率可以提高到 ±100**
+   - 确定性只要求"主机发给所有人的是同一个整数"，不要求整数是 `-1/0/1`
+   - 主机做 `float(v)/100.0` 再进 `sim` 的量化函数即可，**逐位一致，确定性完全保住**
+   - 这一步能解锁模拟量转向（车球类玩法变得可行）
+
+3. **`INPUT_DELAY` 要调大**
+   - 现在是 `4` tick（≈67ms），面对 WiFi + 浏览器应提到 **6–8 tick（100–133ms）**
+   - 这是选手机方案的真实代价，也是为什么它天然指向"不吃反应速度"的玩法
+
+#### 页面实现要点
+
+- `<meta viewport>` 带 `user-scalable=no, viewport-fit=cover`
+- CSS 必须：`touch-action:none` + `overscroll-behavior:none` + `user-select:none`
+- **指针事件按 `pointerId` 追踪**（`Map<pointerId, button>`），三个事件都要处理：`pointerdown` / `pointerup` / **`pointercancel`**
+- `visibilitychange` 切后台时**必须清空 held**，否则"手指松了坦克还在开"
+- **动态原点摇杆**：手指落点即基点，半径 `R = min(w,h)*0.28`
+- 死区 **0.12，且必须带迟滞**（进 0.15 / 出 0.10），否则临界点抖动刷包
+- 径向死区要**重映射回 0..1**，不能只截断
+- **`navigator.wakeLock` 在 `http://` 下不可用**（需要安全上下文），必须改用循环静音视频（NoSleep.js 思路，约 1KB base64 内联）
+- 屏幕必须显示：自己的 pid/颜色、**RTT + 信号条**、连接状态
+
+#### 槽位与重连
+
+- token：首次访问生成 UUID，存 `localStorage`，同时放 URL `?t=xxx`（换浏览器也能认回）
+- 服务器维护 `token → slot`，槽位固定 4 个取最小空闲
+- **同 token 重复连接要踢掉旧连接**（页面刷新会产生这个，不处理就有幽灵手柄）
+- 超时三级：
+  - **>200ms 无包** → 该手柄输入**归零**（不能保持"一直前进"，坦克会跑飞）
+  - **>3s** → 断开、槽位置空
+  - **>60s** → 才真正释放 token
+- 后两级分开很重要：手机锁屏一秒就回来，不该丢槽位
+
+#### 主机侧每帧
+
+```gdscript
+func poll(delta):
+    _accept_new()                      # TCPServer.is_connection_available() → accept_stream()
+    for pad in pads.values():
+        pad.ws.poll()                  # 必须每帧调，忘了就是"连上了但不说话"
+        match pad.ws.get_ready_state():
+            WebSocketPeer.STATE_OPEN:
+                while pad.ws.get_available_packet_count() > 0:
+                    _on_packet(pad, pad.ws.get_packet().get_string_from_utf8())
+            WebSocketPeer.STATE_CLOSED:
+                _drop(pad)
+```
+
+两条防线：**单包上限 512 字节**、**每连接限速 120 包/秒**。
+
+#### HTTP 服务（手写，约 50 行）
+
+- 读到 `\r\n\r\n` 为止，上限 8KB
+- **只返回 `res://phone/index.html` 一个文件**，不做目录映射（防路径穿越）
+- 必须带 `Content-Length` 和 `Content-Type: text/html; charset=utf-8`
+- `Connection: close`，发完就关；`/favicon.ico` 返回 204
+
+#### 建议的实施顺序（每步独立可验证）
+
+| 步 | 做什么 | 过不去的含义 |
+|---|---|---|
+| 1 | 起 8080，手机打开看到 "hello" | 网络/防火墙问题，**先解决再写别的** |
+| 2 | 起 8081，手机连上，主机打印 pid | `accept_stream` 用法有误 |
+| 3 | 加摇杆，主机打印 `ax/ay` | 指针事件或死区数学 |
+| 4 | 加 ping/pong 看 RTT | 应 <5ms；>30ms 是 WiFi 或包太大 |
+| 5 | 4 台手机同时连 | 槽位 / 踢旧连接逻辑 |
+| 6 | **接进现有坦克 sim** | 过了这步就有真的手机手柄坦克 |
+
+> **第 1 步过不去，后面全是空谈。** AP 隔离、防火墙、绑地址这三个问题会在这一步全部暴露。
+
+### 3.2 其他未做的事情
+
+- **音效**：完全没有（开火/命中/爆炸），性价比最高的下一步
+- **手感打磨**：炮塔独立转向、命中顿帧、屏幕震动（`arena_view.add_shake()` 已预留但未接入）
+- **公网支持**：现在是严格重放，无回滚，公网会有明显延迟
+- **主机迁移**：主机掉线 = 游戏结束
+- **导出**：未做导出配置。注意 `phone/*.html` 需要加进非资源文件过滤器
+- **git**：未初始化
+
+---
+
+## 4. 关键约束（改动前必读）
+
+### 4.1 不能破坏的不变量
+
+1. **`sim.gd` 必须是纯逻辑**：不能 `get_node`、不能 `Input`、不能 `rng.randf()` 无种子
+2. **所有浮点必须经 `_q()` 量化**：否则跨 CPU 会产生位级差异并累积成分叉
+3. **`RandomNumberGenerator` 必须显式 seed**：地图生成靠它，种子由主机下发
+4. **主机顺序**：`取输入快照 → step → 广播快照`，顺序错了客户端错一帧
+5. **tick 包必须 `reliable`**：改回 `unreliable` 会因丢包永久分叉
+6. **`arena_view.gd` 只读 sim**：任何写 sim 的行为都会破坏同步
+
+### 4.2 架构分界线：完美信息
+
+当前架构是**完美信息**的（所有端跑同一份 sim，都知道全部状态）。
+
+| 类型 | 是否可做 | 说明 |
+|---|---|---|
+| 视野迷雾 | ✅ 零成本 | 纯渲染层过滤 |
+| 雷达 / 扫描 / 延迟地图 | ✅ 零成本 | 同上 |
+| **手牌 / 身份 / 隐藏道具** | ❌ 需重写 | 要改成主机按客户端裁剪状态 |
+
+**手机方案会改变这一点**：手机是私人屏幕，所以"大屏共享世界 + 手机私有信息"（Jackbox 架构）是可行的方向，但那需要额外的状态裁剪逻辑，属于新架构。
+
+---
+
+## 5. 踩过的坑（血泪史，别再踩）
+
+这几条都是**测试真抓出来的**，不是推理出来的。
+
+### 坑 1：tick 包用 `unreliable_ordered` 导致永久分叉
+
+`lan-2p` 立刻报 `GAP` 且两端 hash 不同。**锁步对丢包零容忍**——少一个 tick 的输入，两端状态就永久分叉。
+改成 `reliable` 后消失。LAN 上每 tick 包只有几十字节，60 包/秒 ≈ 2KB/s，完全负担得起。
+
+### 坑 2：L 形掩体是镜像而不是旋转
+
+`map-sanity` 报"找不到 180° 对称块"。用镜像生成四角，玩家会出生在"吃亏"的那一半地图。
+**中心对称必须是 180° 旋转**（`Rect2(cx*2 - x - w, cy*2 - y - h, w, h)`），不是 x/y 分别镜像。
+
+### 坑 3：四角 L 形的横竖两臂重叠
+
+同一个测试报 `walls overlap`。重叠区会产生穿模缝隙，坦克能钻进去。
+竖臂要**从横臂下方开始**（`y + THICK`），长度 `ARM - THICK`。
+
+### 坑 4：中途加入的客户端卡死
+
+客户端收到"对局进行中"后自作主张断开连接 → 主机把它踢出名单 → **剩下的人也永远等不到开局**。
+改法：**保持连接，只回大厅等待**，这样下一局能直接带上。
+
+### 坑 5：测试自身竞态导致假失败
+
+`live-3p` 一度报失败，实际是三端停在 1501/1502/1503 不同 tick 上比较（`state_hash` 含 tick）。
+为此外给 `main.gd` 加了 `freeze_at_tick` 钩子，测试在开局就设好冻结点。
+
+> **教训**：主循环会在一帧内批量消化多个 tick，所以冻结点必须**提前设置**，不能等快到时再设。
+
+### 坑 6：`--script` 只接受 `SceneTree` / `MainLoop` 子类
+
+把 `extends Node` 的实现直接传给 `--script` 会报
+`Can't load the script ... as it doesn't inherit from SceneTree or MainLoop`。
+正确做法是写一个 `extends SceneTree` 的薄入口，把 Node 实现挂到 `root` 下。
+
+### 坑 7：用 PowerShell `Set-Content` 改 `.gd` 文件会把中文注释弄成乱码
+
+实测发生了，文件直接变成非法 UTF-8 读不了。
+**改代码用 `edit` / `write` / `apply_patch` 工具，不要用 PowerShell 重定向写文件。**
+
+### 坑 8：headless 无第二个玩家时会无限等待
+
+`net_test_main.gd` 的主机会一直等 `players.size() >= min_players`。已在 `net_runner_node.gd`
+加了 `TIMEOUT_SECONDS = 60` 兜底。**新写测试脚本记得也加超时。**
+
+---
+
+## 6. 快速恢复上下文（冷启动清单）
+
+接手的模型请按顺序做这几件事：
+
+1. `cd D:\GameDev2`，读 `README.md`（设计说明）+ 本文档
+2. 确认 Godot 存在：`Test-Path 'D:\Godot\Godot_v4.7.2-stable_win64_console.exe'`
+3. 跑一次全量测试确认基线：
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_all_tests.ps1
+   ```
+   期望 `ALL SCENARIOS PASSED`（7/7，约 3-5 分钟）
+4. 看一眼运行时画面（可选）：
+   ```powershell
+   & 'D:\Godot\Godot_v4.7.2-stable_win64_console.exe' --path D:\GameDev2 --script res://tests/shot_main.gd -- D:/GameDev2/shots
+   ```
+   会生成 `shots/01_lobby.png`、`02_arena.png`、`03_action.png`
+5. 确认要做的事：**当前待办是 §3.1 手机手柄**，按那里的 6 步顺序推进
+6. 动手前先 `git init` + 提交一次基线
+
+---
+
+## 7. 文件清单（截至本文档）
+
+| 文件 | 行数（实测） | 作用 | 状态 |
+|---|---|---|---|
+| `project.godot` | - | 项目配置、输入映射、端口 | 稳定 |
+| `scenes/Main.tscn` | - | 唯一场景（Control 根） | 稳定 |
+| `scripts/sim.gd` | 511 | **确定性模拟（核心）** | 稳定，勿轻改 |
+| `scripts/net.gd` | 286 | ENet 联机层 | 稳定 |
+| `scripts/main.gd` | 531 | 大厅 UI + 主循环 | 稳定（含测试钩子） |
+| `scripts/arena_view.gd` | 211 | 渲染层 | 可自由改 |
+| `tests/test_sim.gd` | 136 | 逻辑确定性测试 | 稳定 |
+| `tests/test_maps.gd` | 73 | 200 种子地图检查 | 稳定 |
+| `tests/net_test_main.gd` | 15 | headless 联机入口（SceneTree） | 稳定 |
+| `tests/net_runner_node.gd` | 145 | headless 联机 Bot（Node） | 稳定 |
+| `tests/live_main.gd` | 13 | 真实场景入口（SceneTree） | 稳定 |
+| `tests/live_runner_node.gd` | 118 | 真实场景 Bot（Node） | 稳定 |
+| `tests/shot_main.gd` | 10 | 截图入口（SceneTree） | 稳定 |
+| `tests/shot_node.gd` | 36 | 截图实现（Node） | 稳定 |
+| `tests/run_all_tests.ps1` | 115 | 测试总入口 | 稳定 |
+| `README.md` | - | 玩家向说明 + 设计思路 | 稳定 |
+| **`scripts/phone/*`** | **0** | **手机手柄（未创建）** | **待做** |
+| **`phone/index.html`** | **0** | **手机页面（未创建）** | **待做** |
